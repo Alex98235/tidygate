@@ -13,9 +13,13 @@ import json
 import subprocess
 from pathlib import Path
 
+import os
 import pytest
 
 import tidygate as tg
+
+
+windows_only = pytest.mark.skipif(os.name != "nt", reason="MSYS2 drive-path rewrite is Windows-only")
 
 
 # -- glob matching ---------------------------------------------------------
@@ -75,14 +79,17 @@ class TestGlobMatch:
 class TestTransformCommand:
     """A path rewrite that corrupts a command is the worst failure class."""
 
+    @windows_only
     def test_posix_drive_path_to_native(self) -> None:
         got = tg._transform_command("clang++ -I/C/msys64/ucrt64/include -c a.cpp", ".")
         assert got == "clang++ -IC:/msys64/ucrt64/include -c a.cpp"
 
+    @windows_only
     def test_drive_at_start_of_command(self) -> None:
         got = tg._transform_command("/C/msys64/ucrt64/bin/clang++ -c a.cpp", ".")
         assert got == "C:/msys64/ucrt64/bin/clang++ -c a.cpp"
 
+    @windows_only
     def test_drive_inside_quotes(self) -> None:
         got = tg._transform_command('clang++ "-I/C/inc dir" -c a.cpp', ".")
         assert got == 'clang++ "-IC:/inc dir" -c a.cpp'
