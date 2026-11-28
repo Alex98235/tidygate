@@ -35,7 +35,8 @@ def hook_env(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def _analysis(returncode: int, diagnostics: list[dict] | None = None) -> dict:
+def _analysis(returncode: int, diagnostics: list[dict] | None = None,
+              units: dict | None = None) -> dict:
     diags = diagnostics or []
     return {
         "session": "s",
@@ -45,6 +46,7 @@ def _analysis(returncode: int, diagnostics: list[dict] | None = None) -> dict:
         "fix_list": {"session": "s", "files": [], "tu_yamls": 0},
         "clean": not diags,
         "returncode": returncode,
+        "units": units or {"expected": 1, "analysed": 1, "failed": 0},
     }
 
 
@@ -76,3 +78,48 @@ class TestAnalyserCrashFailsClosed:
                 "severity": "error", "check": "x", "message": "m"}
         monkeypatch.setattr(tg, "analyze", lambda *a, **k: _analysis(1, [diag]))
         assert tg.run_hook() == 1
+
+
+class TestPartialAnalysisFailsClosed:
+    """Diagnostics from surviving units must not paper over a unit that crashed."""
+
+    def test_partial_failure_blocks_even_with_findings(
+        self, hook_env: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        diag = {"file": "src/a.cpp", "line": 1, "column": 1,
+                "severity": "error", "check": "x", "message": "m"}
+        units = {"expected": 3, "analysed": 1, "failed": 2}
+        monkeypatch.setattr(tg, "analyze", lambda *a, **k: _analysis(1, [diag], units))
+        assert tg.run_hook() == 1
+
+    def test_partial_failure_blocks_even_when_clean(
+        self, hook_env: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        units = {"expected": 2, "analysed": 1, "failed": 1}
+        monkeypatch.setattr(tg, "analyze", lambda *a, **k: _analysis(1, [], units))
+        assert tg.run_hook() == 1
+
+    def test_partial_failure_message_counts_the_units(
+        self, hook_env: None, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        units = {"expected": 3, "analysed": 1, "failed": 2}
+        monkeypatch.setattr(tg, "analyze", lambda *a, **k: _analysis(1, [], units))
+        tg.run_hook()
+        err = capsys.readouterr().err
+        assert "could not analyse 2 of 3" in err
+        assert "cannot vouch for the rest" in err
+
+    def test_all_units_analysed_with_findings_still_reports_findings(
+        self, hook_env: None, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """The normal case must not be mistaken for a partial failure."""
+        diag = {"file": "src/a.cpp", "line": 1, "column": 1,
+                "severity": "error", "check": "x", "message": "m"}
+        units = {"expected": 2, "analysed": 2, "failed": 0}
+        monkeypatch.setattr(tg, "analyze", lambda *a, **k: _analysis(1, [diag], units))
+        assert tg.run_hook() == 1
+        err = capsys.readouterr().err
+        assert "could not analyse" not in err
+        assert "clang-tidy: 1 finding(s)" in err

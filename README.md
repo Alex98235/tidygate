@@ -30,7 +30,7 @@ tidygate hook
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/Alex98235/tidygate
-    rev: v0.1.0
+    rev: v0.1.1
     hooks:
       - id: tidygate
 ```
@@ -44,6 +44,23 @@ tidygate install-hook
 This writes a native `.git/hooks/pre-commit` that runs `tidygate hook` on every
 `git commit`. The hook is fail-only: it reports findings and exits non-zero,
 leaving you to apply fixes and re-stage.
+
+### Updating
+
+A git install is pinned to whatever it was installed from, so updating means
+installing again at an explicit ref:
+
+```bash
+# An exact release
+uv tool install --force git+https://github.com/Alex98235/tidygate@v0.1.1
+
+# The latest commit on main
+uv tool install --force git+https://github.com/Alex98235/tidygate
+```
+
+`uv tool upgrade` is unreliable for git sources, since it may reuse the cached
+checkout; pin the ref instead. With the pre-commit framework, update `rev:` in
+`.pre-commit-config.yaml` and run `pre-commit autoupdate`.
 
 ---
 

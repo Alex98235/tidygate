@@ -1080,6 +1080,13 @@ def analyze(
     yamls = list(fixes_dir.glob("*.yaml"))
     fix_files = _yaml_fix_files(fixes_dir)
 
+    # run-clang-tidy exits non-zero if any translation unit failed, but it only
+    # writes a fixes file for the ones that ran. Comparing the expected count to
+    # the files produced separates "analysed everything, found something" from
+    # "some unit crashed", which the aggregate return code cannot.
+    expected = len(entries)
+    failed = max(0, expected - len(yamls))
+
     CFG().work_dir.mkdir(parents=True, exist_ok=True)
     CFG().current_session.write_text(session_id, encoding="utf-8")
 
@@ -1091,6 +1098,7 @@ def analyze(
         "fix_list": {"session": session_id, "files": fix_files, "tu_yamls": len(yamls)},
         "clean": not diagnostics,
         "returncode": proc.returncode,
+        "units": {"expected": expected, "analysed": len(yamls), "failed": failed},
     }
 
 
@@ -1385,7 +1393,29 @@ def run_hook() -> int:
     n_hunk_filtered = n_pre_hunk - len(filtered)
 
     # A non-zero analyser exit with nothing parsable is a crash or a broken
-    # database, not a clean run. Pass only when the analysis actually ran.
+    # database, not a clean run. So is any translation unit that never produced
+    # a fixes file: run-clang-tidy reports the ones that survived, and passing on
+    # a partial analysis would hide the finding that crashed it. Pass only when
+    # every unit ran.
+    units = result.get("units") or {}
+    failed_units = units.get("failed", 0)
+
+    if failed_units:
+        print("", file=sys.stderr)
+        print("tidygate: commit blocked", file=sys.stderr)
+        print(
+            f"  clang-tidy could not analyse {failed_units} of "
+            f"{units['expected']} translation unit(s); {units['analysed']} ran.",
+            file=sys.stderr,
+        )
+        print(
+            "  the findings below are from the units that survived, so the gate "
+            "cannot vouch for the rest. Run `tidygate analyze` for the raw output.",
+            file=sys.stderr,
+        )
+        print("", file=sys.stderr)
+        return 1
+
     if result["returncode"] != 0 and not result["diagnostics"]:
         print("", file=sys.stderr)
         print("tidygate: commit blocked", file=sys.stderr)
