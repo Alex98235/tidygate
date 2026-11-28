@@ -566,6 +566,13 @@ def _view_database(entries: list[dict], work_root: Path) -> list[dict]:
         for key in ("file", "directory"):
             if copy.get(key):
                 copy[key] = str(_map_target(Path(copy[key]), work_root))
+        # The view holds tracked files only, so a mapped directory (typically
+        # <view>/build) does not exist. clang-tidy launched with a missing
+        # working directory dies with an illegal-instruction fault, so point
+        # the entry at the view root, which always exists and has the same
+        # relative layout.
+        if copy.get("directory") and not Path(copy["directory"]).is_dir():
+            copy["directory"] = str(work_root)
         if copy.get("command"):
             # Longest first, so a directory prefix is replaced before a file
             # path that happens to contain it as a substring.
@@ -1377,6 +1384,24 @@ def run_hook() -> int:
 
     n_hunk_filtered = n_pre_hunk - len(filtered)
 
+    # A non-zero analyser exit with nothing parsable is a crash or a broken
+    # database, not a clean run. Pass only when the analysis actually ran.
+    if result["returncode"] != 0 and not result["diagnostics"]:
+        print("", file=sys.stderr)
+        print("tidygate: commit blocked", file=sys.stderr)
+        print(
+            "  clang-tidy did not run correctly: it exited "
+            f"{result['returncode']} without reporting any diagnostic.",
+            file=sys.stderr,
+        )
+        print(
+            "  run `tidygate analyze` to see the raw output - this is a "
+            "toolchain or compile-database fault, not a finding.",
+            file=sys.stderr,
+        )
+        print("", file=sys.stderr)
+        return 1
+
     problems = bool(filtered) or not fmt["ok"]
     if not problems:
         return 0
@@ -1447,11 +1472,32 @@ def hook_plan() -> dict:
     return {"command": command, "status": status, "notes": notes}
 
 
+def _hooks_dir() -> Path:
+    """The directory git reads hooks from, or exit with an actionable message.
+
+    Asking git rather than assuming ``.git/hooks`` keeps this correct in a
+    linked worktree, where ``.git`` is a file pointing at the main checkout,
+    and in a submodule.
+    """
+    proc = subprocess.run(
+        ["git", "rev-parse", "--git-path", "hooks"],
+        cwd=REPO_ROOT(),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        _die(f"could not locate the git hooks directory under {REPO_ROOT().as_posix()}")
+    path = Path(proc.stdout.strip())
+    if not path.is_absolute():
+        path = REPO_ROOT() / path
+    return path
+
+
 def install_hook() -> dict:
     plan = hook_plan()
-    hooks_dir = REPO_ROOT() / ".git" / "hooks"
+    hooks_dir = _hooks_dir()
     if not hooks_dir.is_dir():
-        _die(f"no .git/hooks directory under {REPO_ROOT().as_posix()} - is this a git checkout?")
+        _die(f"no hooks directory at {hooks_dir.as_posix()} - is this a git checkout?")
     hook_path = hooks_dir / "pre-commit"
     existing = hook_path.read_text(encoding="utf-8", errors="replace") if hook_path.exists() else ""
     if existing and "tidygate" not in existing:
