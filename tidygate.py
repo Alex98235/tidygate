@@ -172,7 +172,7 @@ source_roots = ["src", "include"]
 never_fix = []
 
 # clang-tidy's -header-filter. Generated from source_roots when absent.
-# header_filter = '.*[/\\\\](src|include)([/\\\\].*)?$'
+# header_filter = .*[/\\\\](src|include)([/\\\\].*)?$
 
 # File suffixes treated as C/C++ sources.
 # suffixes = [".cpp", ".h", ".hpp", ".cc", ".cxx", ".hh"]
@@ -516,8 +516,14 @@ def _map_target(path: Path | str, view_root: Path, invert: bool = False) -> Path
         return resolved
 
 
-def ensure_db(force: bool = False, view_root: Path | None = None) -> Path:
-    """Return a clang-tidy friendly compile database, regenerating if stale."""
+def ensure_db(force: bool = False) -> Path:
+    """Return a clang-tidy friendly compile database, regenerating if stale.
+
+    The cached database is canonical: every path in it is in repository space,
+    regardless of whether the analysis later runs against a materialised view.
+    Translation into a view belongs to the caller, which writes a session-local
+    copy - a cache keyed on view paths would be rebuilt on every hook run.
+    """
     cfg = CFG()
     src, cache, work = cfg.compile_db, cfg.db_cache, cfg.work_dir
     if not src.exists():
@@ -530,29 +536,44 @@ def ensure_db(force: bool = False, view_root: Path | None = None) -> Path:
         return cache
 
     entries = json.loads(src.read_text(encoding="utf-8-sig"))
-    work_root = (view_root or REPO_ROOT()).resolve()
     for entry in entries:
         if entry.get("command"):
             entry["command"] = _transform_command(entry["command"], entry.get("directory", ""))
-        # Normalise path separators: clang-tidy matches the source argument
-        # against the file field, and backslashes on Windows break the match
-        # when the source is passed with forward slashes (which pathlib often
-        # produces). Forward slashes are universal.
-        if entry.get("file"):
-            entry["file"] = entry["file"].replace("\\", "/")
-        if entry.get("directory"):
-            entry["directory"] = entry["directory"].replace("\\", "/")
-        # Clang resolves a relative command from its working directory, which
-        # the analysis runs in; anchoring it keeps relative include paths and
-        # -o targets pointing at the repository. The file field stays in
-        # repo-space because the targets passed to analyze are also in
-        # repo-space and the comparison needs to match.
-        if entry.get("directory") and view_root is not None:
-            entry["directory"] = str(work_root)
+        # Normalise path separators: clang-tidy matches its source argument
+        # against the file field by string comparison, so a path carrying
+        # backslashes never matches one resolved through pathlib.
+        for key in ("file", "directory"):
+            if entry.get(key):
+                entry[key] = entry[key].replace("\\", "/")
 
     work.mkdir(parents=True, exist_ok=True)
     cache.write_text(json.dumps(entries, indent=2), encoding="utf-8")
     return cache
+
+
+def _view_database(entries: list[dict], work_root: Path) -> list[dict]:
+    """Rewrite compile-db entries so they describe *work_root*.
+
+    clang-tidy compiles what the database points at. Analysing a materialised
+    view means every path in the database has to name the view, or the analysis
+    silently re-reads the working tree - which is the exact defect the view
+    exists to prevent. The command string is rewritten too: it usually contains
+    the source path as well as -o and -I arguments that must follow.
+    """
+    out = []
+    for entry in entries:
+        copy = dict(entry)
+        for key in ("file", "directory"):
+            if copy.get(key):
+                copy[key] = str(_map_target(Path(copy[key]), work_root))
+        if copy.get("command"):
+            # Longest first, so a directory prefix is replaced before a file
+            # path that happens to contain it as a substring.
+            root = REPO_ROOT().as_posix()
+            replacement = work_root.as_posix()
+            copy["command"] = copy["command"].replace(root, replacement)
+        out.append(copy)
+    return out
 
 
 def _db_entries() -> list[dict]:
@@ -989,8 +1010,10 @@ def analyze(
         }
 
     work_root = (root or REPO_ROOT()).resolve()
-    db = ensure_db(view_root=work_root)
-    wanted = {str(Path(t).resolve()) for t in targets}
+    db = ensure_db()
+    wanted = {
+        str(_map_target(Path(t).resolve().as_posix(), work_root)) for t in targets
+    }
 
     session_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     session = CFG().sessions_dir / session_id
@@ -999,11 +1022,13 @@ def analyze(
     fixes_dir.mkdir(parents=True, exist_ok=True)
     db_dir.mkdir(parents=True, exist_ok=True)
 
-    entries = [
+    canonical = json.loads(db.read_text(encoding="utf-8"))
+    kept = [
         e
-        for e in json.loads(db.read_text(encoding="utf-8"))
-        if str(Path(e["file"]).resolve()) in wanted
+        for e in canonical
+        if e.get("file") and str(Path(e["file"]).resolve()) in {str(Path(t).resolve()) for t in targets}
     ]
+    entries = _view_database(kept, work_root) if work_root != REPO_ROOT() else kept
     (db_dir / "compile_commands.json").write_text(json.dumps(entries, indent=2), encoding="utf-8")
     # Copy clang-tidy configuration into the database directory so
     # run-clang-tidy (which runs its --list-checks check from the -p directory)
@@ -1034,7 +1059,16 @@ def analyze(
     diagnostics = _parse_diagnostics(output)
     if work_root != REPO_ROOT():
         for diag in diagnostics:
-            diag["file"] = str(_map_target(Path(diag["file"]), work_root, invert=True))
+            raw = diag["file"]
+            path = Path(raw)
+            # clang-tidy often reports paths relative to the compile-db
+            # directory, so a bare "src/a.cpp" has to be anchored to the view
+            # before it can be translated back to the repository. Without this
+            # the path resolves against the process CWD and the scope filter
+            # drops every finding.
+            if not path.is_absolute():
+                path = work_root / path
+            diag["file"] = str(_map_target(path, work_root, invert=True))
 
     yamls = list(fixes_dir.glob("*.yaml"))
     fix_files = _yaml_fix_files(fixes_dir)

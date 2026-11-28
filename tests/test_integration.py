@@ -1,92 +1,122 @@
 """
 Integration test: runs clang-tidy and clang-format against a real C++ file.
 
-Marked as ``integration`` because it needs a working toolchain on PATH.
-Skipped by default (``pytest -m 'not integration'``).
+Marked as ``integration`` because it needs a working toolchain. Skipped by
+default; run with ``pytest -m integration``.
 
-The test creates a temporary repo, stages a file with a known clang-tidy
-finding, and asserts that the hook reports it. A second assertion checks
-that a clean file passes. A third checks that an unstaged edit is ignored.
+Each test builds its own throwaway repository rather than sharing a fixture,
+because the state these tests manipulate - what is staged, what is on disk -
+is exactly the thing under test.
 """
 
 from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-from conftest import clang_required, with_db
-
 import tidygate as tg
+from conftest import clang_toolchain_available
+
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.skipif(
+        not clang_toolchain_available(), reason="requires a real clang toolchain"
+    ),
+]
+
+CLEAN = "int main() {\n  return 0;\n}\n"
+FAULT = "int main() {\n  int x = 42;\n  return x;\n}\n"
 
 
-@clang_required
+def _git(root: Path, *args: str) -> str:
+    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)}: {r.stderr}")
+    return r.stdout
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    """A committed repository whose clang-tidy config flags const-correctness."""
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "config", "user.email", "test@tidygate")
+    _git(tmp_path, "config", "user.name", "tidygate-test")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "build").mkdir()
+
+    # Unquoted: clang-tidy's YAML reader treats a quoted value as literal text,
+    # so 'Checks: "-*,foo"' enables nothing and the gate reports clean forever.
+    (tmp_path / ".clang-tidy").write_text("Checks: -*,misc-const-correctness\n", encoding="utf-8")
+    (tmp_path / "tidygate.toml").write_text(
+        'source_roots = ["src"]\ncompile_db = "build/compile_commands.json"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / ".gitignore").write_text("build/\n", encoding="utf-8")
+    (tmp_path / "src" / "a.cpp").write_text(CLEAN, encoding="utf-8")
+
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-qm", "init")
+
+    root_posix = tmp_path.as_posix()
+    db = [{
+        "directory": root_posix,
+        "file": f"{root_posix}/src/a.cpp",
+        "command": "clang++ -std=c++20 -c src/a.cpp -o a.o",
+    }]
+    (tmp_path / "build" / "compile_commands.json").write_text(
+        json.dumps(db, indent=2), encoding="utf-8"
+    )
+    return tmp_path
+
+
+def _hook(root: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(Path(tg.__file__)), "hook"],
+        cwd=root, capture_output=True, text=True,
+    )
+
+
 class TestHookEndToEnd:
-    """Runs ``tidygate hook`` against a real clang-tidy toolchain."""
+    def test_clean_tree_passes(self, repo: Path) -> None:
+        assert _hook(repo).returncode == 0
 
-    def _setup(self, root: Path) -> None:
-        """One committed file, a compile db and a .clang-tidy that fires."""
-        with_db(root)
-        (root / ".clang-tidy").write_text(
-            "Checks: '-*,misc-const-correctness'\nWarningsAsErrors: '*'\n",
-            encoding="utf-8",
-        )
+    def test_staged_fault_is_caught(self, repo: Path) -> None:
+        """The fault is in the index and nowhere on disk.
 
-    def test_staged_fault_is_caught(self, tmp_path: Path,
-                                    monkeypatch: pytest.MonkeyPatch) -> None:
-        root = tmp_path
-        self._setup(root)
-        monkeypatch.chdir(root)
-        tg._set_root(root)
-        tg._reset_config(None)
+        This is the case the working-tree analysis missed entirely: the file on
+        disk is clean, so a gate that reads the disk reports nothing.
+        """
+        (repo / "src" / "a.cpp").write_text(FAULT, encoding="utf-8")
+        _git(repo, "add", "src/a.cpp")
+        (repo / "src" / "a.cpp").write_text(CLEAN, encoding="utf-8")
 
-        # Stage a variable that clang-tidy wants as const.
-        (root / "src" / "a.cpp").write_text(
-            "int main() {\n  int x = 42;\n  return x;\n}\n", encoding="utf-8"
-        )
-        subprocess.run(["git", "-C", str(root), "add", "src/a.cpp"], check=True)
-        # Revert the worktree so the old code would miss the finding.
-        (root / "src" / "a.cpp").write_text("int main() {\n  return 0;\n}\n", encoding="utf-8")
+        assert "x = 42" in _git(repo, "show", ":src/a.cpp")
+        assert "x = 42" not in (repo / "src" / "a.cpp").read_text()
 
-        r = subprocess.run(
-            [sys.executable, str(tg.REPO_DIR / "tidygate.py"), "hook"],
-            cwd=root, capture_output=True, text=True,
-        )
-        assert r.returncode == 1, f"hook should block: {r.stderr[:200]}"
-        assert "tidygate: commit blocked" in (r.stderr or "")
+        result = _hook(repo)
+        assert result.returncode == 1, f"should block: {result.stderr[:300]}"
+        assert "commit blocked" in result.stderr
+        assert "misc-const-correctness" in result.stderr
+        assert "checked the staged content" in result.stderr
 
-    def test_clean_file_passes(self, tmp_path: Path,
-                               monkeypatch: pytest.MonkeyPatch) -> None:
-        root = tmp_path
-        self._setup(root)
-        monkeypatch.chdir(root)
-        tg._set_root(root)
-        tg._reset_config(None)
+    def test_unstaged_edit_does_not_block(self, repo: Path) -> None:
+        (repo / "src" / "a.cpp").write_text(FAULT, encoding="utf-8")
+        assert _hook(repo).returncode == 0
 
-        r = subprocess.run(
-            [sys.executable, str(tg.REPO_DIR / "tidygate.py"), "hook"],
-            cwd=root, capture_output=True, text=True,
-        )
-        assert r.returncode == 0
+    def test_no_copy_is_left_behind(self, repo: Path) -> None:
+        (repo / "src" / "a.cpp").write_text(FAULT, encoding="utf-8")
+        _git(repo, "add", "src/a.cpp")
+        _hook(repo)
+        assert not [p for p in repo.iterdir() if p.name.startswith("tidygate-")]
 
-    def test_unstaged_edit_does_not_block(self, tmp_path: Path,
-                                          monkeypatch: pytest.MonkeyPatch) -> None:
-        root = tmp_path
-        self._setup(root)
-        monkeypatch.chdir(root)
-        tg._set_root(root)
-        tg._reset_config(None)
+    def test_finding_is_reported_at_a_repository_path(self, repo: Path) -> None:
+        """A finding must name a path the user can open, not a scratch copy."""
+        (repo / "src" / "a.cpp").write_text(FAULT, encoding="utf-8")
+        _git(repo, "add", "src/a.cpp")
 
-        # Stage a clean file, then dirty the worktree with a fault.
-        subprocess.run(["git", "-C", str(root), "add", "src/a.cpp"], check=True)
-        (root / "src" / "a.cpp").write_text(
-            "int main() {\n  int x = 42;\n  return x;\n}\n", encoding="utf-8"
-        )
-
-        r = subprocess.run(
-            [sys.executable, str(tg.REPO_DIR / "tidygate.py"), "hook"],
-            cwd=root, capture_output=True, text=True,
-        )
-        assert r.returncode == 0
+        result = _hook(repo)
+        assert "src/a.cpp" in result.stderr.replace("\\", "/")

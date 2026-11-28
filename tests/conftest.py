@@ -61,7 +61,7 @@ def repo() -> Iterator[Path]:
 
         (root / "src").mkdir()
         (root / ".clang-tidy").write_text(
-            "Checks: '-*,readability-*'\n", encoding="utf-8"
+            "Checks: -*,readability-*\n", encoding="utf-8"
         )
 
         yield root
@@ -120,11 +120,22 @@ def cfg(repo_with_db: Path) -> tg.Config:
 
 
 def clang_toolchain_available() -> bool:
-    """True when clang-tidy, clang-format and run-clang-tidy are on PATH."""
-    for name in ("clang-tidy", "clang-format", "run-clang-tidy"):
-        if not shutil.which(name):
-            return False
-    return True
+    """True when clang-tidy, clang-format and run-clang-tidy are usable here.
+
+    Checked through the tool's own discovery functions rather than
+    shutil.which: run-clang-tidy ships as an extensionless Python script, which
+    shutil.which does not find on Windows, yet the tool locates it through a
+    sibling probe next to clang-tidy.
+    """
+    return all(
+        fn() is not None
+        for fn in (
+            tg.find_clang_tidy,
+            tg.find_clang_format,
+            tg.find_run_clang_tidy,
+            tg.find_clang_apply_replacements,
+        )
+    )
 
 
 clang_required = pytest.mark.skipif(
