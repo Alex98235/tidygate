@@ -45,6 +45,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import uuid
@@ -479,7 +480,22 @@ def _transform_command(command: str, directory: str) -> str:
     return _RSP_RE.sub(expand, command)
 
 
-def ensure_db(force: bool = False) -> Path:
+def _map_target(path: Path | str, view_root: Path, invert: bool = False) -> Path:
+    """Translate a path between the repository and a materialised view.
+
+    A compile database written for the repository describes files under the
+    repository root. Analysis runs in a view holding the same relative layout,
+    so the only translation needed is the root prefix in either direction.
+    """
+    resolved = Path(path).resolve()
+    from_root, to_root = (REPO_ROOT(), view_root) if not invert else (view_root, REPO_ROOT())
+    try:
+        return to_root / resolved.relative_to(from_root)
+    except ValueError:
+        return resolved
+
+
+def ensure_db(force: bool = False, view_root: Path | None = None) -> Path:
     """Return a clang-tidy friendly compile database, regenerating if stale."""
     cfg = CFG()
     src, cache, work = cfg.compile_db, cfg.db_cache, cfg.work_dir
@@ -493,9 +509,17 @@ def ensure_db(force: bool = False) -> Path:
         return cache
 
     entries = json.loads(src.read_text(encoding="utf-8-sig"))
+    work_root = (view_root or REPO_ROOT()).resolve()
     for entry in entries:
         if entry.get("command"):
             entry["command"] = _transform_command(entry["command"], entry.get("directory", ""))
+        # Clang resolves a relative command from its working directory, which
+        # the analysis runs in; anchoring it keeps relative include paths and
+        # -o targets pointing at the repository. The file field stays in
+        # repo-space because the targets passed to analyze are also in
+        # repo-space and the comparison needs to match.
+        if entry.get("directory") and view_root is not None:
+            entry["directory"] = str(work_root)
 
     work.mkdir(parents=True, exist_ok=True)
     cache.write_text(json.dumps(entries, indent=2), encoding="utf-8")
@@ -525,7 +549,10 @@ def _diff_hunks(staged: bool = True) -> dict[str, set[int]]:
 
     Returns ``{absolute_file_path: set_of_changed_line_numbers}``.
     Used to filter clang-tidy findings to only lines the user actually
-    touched, avoiding pre-existing findings in unchanged regions.
+    touched, avoiding pre-existing findings in unchanged regions. The analysis
+    runs against the staged content (see :func:`prepare_staged_view`), so the
+    line numbers here describe the same revision the diagnostics were
+    produced from.
     """
     cmd = ["diff", "--cached", "--unified=0"] if staged else ["diff", "--unified=0", "HEAD"]
     raw = _git(*cmd)
@@ -560,6 +587,105 @@ def changed_files(staged: bool) -> list[str]:
         out = _git("diff", "--name-only", "--diff-filter=ACM", "HEAD")
         out += _git("ls-files", "--others", "--exclude-standard")
     return sorted({line.strip() for line in out.splitlines() if line.strip()})
+
+
+# --------------------------------------------------------------------------
+# Staged-content view
+# --------------------------------------------------------------------------
+#
+# The gate judges the *index*, but clang-tidy analyses a directory on disk and
+# clang-format --dry-run reads the file. With an unstaged edit to a staged
+# file, the two disagree: diagnostics for lines the user staged come back
+# attributed to working-tree text and get dropped by the hunk filter, while
+# findings on lines they never staged can block the commit. Neither is
+# acceptable for a gate, so analysis runs against a materialisation of the
+# index instead of against the user's working tree.
+#
+# `git checkout-index` is used rather than an extra worktree. A worktree is
+# better when it applies - a page-cache-warm checkout, no per-file blame - but
+# it only works when the index can be named by ref, which it cannot once
+# anything is staged. Repositories large enough for the cost to matter are far
+# past the point where a per-commit copy is the bottleneck. The copy holds only
+# tracked files, which is also what makes the hunk filter exact: paths outside
+# the index cannot appear in a diagnostic.
+#
+# One caveat the copy inherits: a *deleted* translation unit has no copy, so a
+# staged deletion whose header is still included elsewhere leaves the analysis
+# reporting that include rather than skipping it. Deleting a TU and staging it
+# is not a common pre-commit shape, and being noisy about it is the safe
+# direction.
+
+_SCRATCH: Path | None = None
+
+
+class StagedView:
+    """A throwaway tree holding the staged content, or the root when clean."""
+
+    __slots__ = ("path", "mode")
+
+    def __init__(self, path: Path, mode: str) -> None:
+        self.path = path
+        self.mode = mode
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return f"<StagedView {self.mode} {self.path}>"
+
+
+def _index_differs_from_head() -> bool:
+    """True when a commit would change something."""
+    return bool(_git("diff", "--cached", "--name-only").strip())
+
+
+def _rmtree(path: Path) -> None:
+    """Delete a tree, working around Windows read-only checkout files."""
+    def _force(func, target, _exc):
+        os.chmod(target, 0o700)
+        func(target)
+
+    shutil.rmtree(path, onerror=_force)
+
+
+def prepare_staged_view() -> StagedView:
+    """Materialise the index when it differs from HEAD.
+
+    An index identical to HEAD means the commit would change nothing, so there
+    is nothing to compare against and the working tree is a faithful stand-in.
+
+    A repository with no commits yet has no HEAD to diff against: the file list
+    is then everything staged for the first commit.
+    """
+    global _SCRATCH
+    root = REPO_ROOT()
+    if not _index_differs_from_head():
+        return StagedView(root, "none")
+
+    scratch = Path(tempfile.mkdtemp(prefix="tidygate-"))
+    try:
+        proc = subprocess.run(
+            ["git", "checkout-index", "-a", "-f", f"--prefix={scratch.as_posix()}/"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        _rmtree(scratch)
+        _die(f"could not materialise the staged files: {exc}")
+    if proc.returncode != 0:
+        _rmtree(scratch)
+        _die(
+            "could not materialise the staged files for analysis: "
+            f"{(proc.stderr or proc.stdout).strip()}"
+        )
+    _SCRATCH = scratch
+    return StagedView(scratch, "checkout-index")
+
+
+def _remove_view(view: StagedView | None) -> None:
+    global _SCRATCH
+    if view is None or view.mode == "none":
+        return
+    _rmtree(view.path)
+    _SCRATCH = None
 
 
 def _abs(rel: str) -> Path:
@@ -789,8 +915,13 @@ def analyze(
     jobs: int = DEFAULT_JOBS,
     scope: str = "staged",
     files: list[str] | None = None,
+    root: Path | None = None,
 ) -> dict:
     """Run clang-tidy in parallel, exporting fixes. Never writes source.
+
+    *root* is the tree the compilation happens in. It defaults to the
+    repository, and the hook passes the materialised index instead so the
+    analysis sees the staged content rather than the working tree.
 
     Writes ``session.json`` recording the scope (``"staged"`` or ``"all"``),
     the scoped file list and the current HEAD, so ``apply_fixes`` can refuse
@@ -809,7 +940,8 @@ def analyze(
             "returncode": 0,
         }
 
-    db = ensure_db()
+    work_root = (root or REPO_ROOT()).resolve()
+    db = ensure_db(view_root=work_root)
     wanted = {str(Path(t).resolve()) for t in targets}
 
     session_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
@@ -819,7 +951,11 @@ def analyze(
     fixes_dir.mkdir(parents=True, exist_ok=True)
     db_dir.mkdir(parents=True, exist_ok=True)
 
-    entries = [e for e in json.loads(db.read_text(encoding="utf-8")) if str(Path(e["file"]).resolve()) in wanted]
+    entries = [
+        e
+        for e in json.loads(db.read_text(encoding="utf-8"))
+        if str(Path(e["file"]).resolve()) in wanted
+    ]
     (db_dir / "compile_commands.json").write_text(json.dumps(entries, indent=2), encoding="utf-8")
 
     recorded_files = files if files is not None else targets
@@ -841,9 +977,12 @@ def analyze(
         "-j",
         str(jobs),
     ]
-    proc = subprocess.run(cmd, cwd=REPO_ROOT(), capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=work_root, capture_output=True, text=True)
     output = (proc.stdout or "") + (proc.stderr or "")
     diagnostics = _parse_diagnostics(output)
+    if work_root != REPO_ROOT():
+        for diag in diagnostics:
+            diag["file"] = str(_map_target(Path(diag["file"]), work_root, invert=True))
 
     yamls = list(fixes_dir.glob("*.yaml"))
     fix_files = _yaml_fix_files(fixes_dir)
@@ -974,21 +1113,39 @@ def apply_fixes(session_id: str | None = None, allow_all: bool = False) -> dict:
     }
 
 
-def format_files(targets: list[str], check: bool = False, jobs: int = DEFAULT_JOBS) -> dict:
+def format_files(
+    targets: list[str],
+    check: bool = False,
+    jobs: int = DEFAULT_JOBS,
+    root: Path | None = None,
+) -> dict:
     """Run clang-format in parallel; check mode is a dry run that never writes.
 
     In check mode ``ok`` is false when any file would change (the caller exits
     non-zero). In write mode ``ok`` is false only when a rewrite failed.
+
+    *root* is the tree the files are read from, defaulting to the repository.
+    The hook passes the materialised index so formatting is judged against the
+    staged content. Reported paths are translated back to the repository.
     """
     if not targets:
         return {"files": [], "ok": True, "count": 0, "mode": "check" if check else "write"}
 
     exe = clang_format()
+    work_root = (root or REPO_ROOT()).resolve()
+
+    def mapped(path: str) -> str:
+        return str(_map_target(Path(path), work_root))
+
+    def back(path: str) -> str:
+        if work_root == REPO_ROOT():
+            return path
+        return str(_map_target(Path(path), work_root, invert=True))
 
     def needs_format(path: str) -> tuple[str, int]:
         proc = subprocess.run(
-            [exe, "--dry-run", "-Werror", path],
-            cwd=REPO_ROOT(),
+            [exe, "--dry-run", "-Werror", mapped(path)],
+            cwd=work_root,
             capture_output=True,
             text=True,
         )
@@ -1005,8 +1162,8 @@ def format_files(targets: list[str], check: bool = False, jobs: int = DEFAULT_JO
 
         def rewrite(path: str) -> int:
             proc = subprocess.run(
-                [exe, "-i", path],
-                cwd=REPO_ROOT(),
+                [exe, "-i", mapped(path)],
+                cwd=work_root,
                 capture_output=True,
                 text=True,
             )
@@ -1016,7 +1173,7 @@ def format_files(targets: list[str], check: bool = False, jobs: int = DEFAULT_JO
             ok = all(code == 0 for code in pool.map(rewrite, changed))
 
     return {
-        "files": changed,
+        "files": [back(path) for path in changed] if work_root != REPO_ROOT() else changed,
         "ok": ok,
         "count": len(targets),
         "mode": "check" if check else "write",
@@ -1093,16 +1250,33 @@ def _in_scope(diag_file: str, scope: set[str]) -> bool:
     return any(os.path.normcase(os.path.normpath(s)) == norm for s in scope)
 
 
+def _hook_work(targets: dict[str, list[str]], view: StagedView) -> tuple[dict, dict, dict]:
+    """Run the analysis and formatting checks against the staged content."""
+    result = analyze(
+        targets["tidy"],
+        jobs=DEFAULT_JOBS,
+        scope="staged",
+        files=targets["scope"],
+        root=view.path,
+    )
+    fmt = format_files(targets["format"], check=True, root=view.path)
+    return result, fmt, _diff_hunks(staged=True)
+
+
 def run_hook() -> int:
     targets = resolve_targets(diff=True, staged=True)
     if not targets["tidy"] and not targets["format"]:
         return 0
 
+    # Everything below judges the same revision: the diagnostics come from the
+    # materialised index, and the hunk filter describes that same tree.
+    view = prepare_staged_view()
+    try:
+        result, fmt, hunks = _hook_work(targets, view)
+    finally:
+        _remove_view(view)
+
     scope = set(targets["scope"])
-    result = analyze(
-        targets["tidy"], jobs=DEFAULT_JOBS, scope="staged", files=targets["scope"]
-    )
-    fmt = format_files(targets["format"], check=True)
 
     # Only show diagnostics for files the user actually changed — otherwise
     # clang-tidy's -header-filter reports pre-existing findings in every
@@ -1112,7 +1286,6 @@ def run_hook() -> int:
 
     # Further filter to only lines the user's diff touched — avoids
     # blocking the commit on pre-existing findings in unchanged code.
-    hunks = _diff_hunks(staged=True)
     if hunks:
         filtered = [d for d in filtered if d["file"] in hunks and d["line"] in hunks[d["file"]]]
 
@@ -1143,8 +1316,10 @@ def run_hook() -> int:
         for path in fmt["files"][:20]:
             print(f"    {path}", file=sys.stderr)
     print("", file=sys.stderr)
-    print("  review then apply fixes:  uv run tidygate.py fix", file=sys.stderr)
-    print("  apply formatting:         uv run tidygate.py format --write", file=sys.stderr)
+    if view.mode != "none":
+        print("  checked the staged content, not your working tree.", file=sys.stderr)
+    print("  review then apply fixes:  tidygate fix", file=sys.stderr)
+    print("  apply formatting:         tidygate format --write", file=sys.stderr)
     print("  re-stage and commit again.", file=sys.stderr)
     return 1
 
