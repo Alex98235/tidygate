@@ -89,7 +89,10 @@ def _run_root() -> Path | None:
             text=True,
         )
     except OSError as exc:
-        _die(f"could not run git: {exc}")
+        _die(
+            f"could not run git ({exc}) - is git installed and on PATH? "
+            "tidygate needs git to find the repository root"
+        )
     if proc.returncode != 0:
         return None
     out = proc.stdout.strip()
@@ -139,15 +142,6 @@ def config_path() -> Path:
 
 def BUILD_DIR() -> Path:  # noqa: N802
     return REPO_ROOT() / "build"
-
-
-def PROJECT_HINT() -> str:  # noqa: N802
-    """What produced the compile database, in the user's own terms.
-
-    tidygate never runs a build system. The default wording says so, and a
-    project that builds differently can override it in the config.
-    """
-    return getattr(CFG(), "project_hint", "") or "generate a compile database first"
 
 
 
@@ -429,6 +423,26 @@ def clang_format() -> str:
     return shutil.which("clang-format") or _sibling("clang-format") or _die("clang-format not found")
 
 
+def find_clang_tidy() -> str | None:
+    """clang-tidy's path, or None. For callers that report rather than run."""
+    return shutil.which("clang-tidy") or _sibling("clang-tidy")
+
+
+def find_clang_format() -> str | None:
+    """clang-format's path, or None. For callers that report rather than run."""
+    return shutil.which("clang-format") or _sibling("clang-format")
+
+
+def find_run_clang_tidy() -> str | None:
+    """run-clang-tidy's path, or None."""
+    return shutil.which("run-clang-tidy") or _sibling("run-clang-tidy")
+
+
+def find_clang_apply_replacements() -> str | None:
+    """clang-apply-replacements' path, or None."""
+    return shutil.which("clang-apply-replacements") or _sibling("clang-apply-replacements")
+
+
 def run_clang_tidy() -> str:
     found = shutil.which("run-clang-tidy") or _sibling("run-clang-tidy")
     return found or _die("run-clang-tidy not found (ships with LLVM)")
@@ -470,7 +484,10 @@ def ensure_db(force: bool = False) -> Path:
     cfg = CFG()
     src, cache, work = cfg.compile_db, cfg.db_cache, cfg.work_dir
     if not src.exists():
-        _die(f"missing {cfg.compile_db.as_posix()} - {PROJECT_HINT()}")
+        _die(
+            f"missing {cfg.compile_db.as_posix()} - tidygate does not build the "
+            "project; generate a compile database and point compile_db at it"
+        )
     fresh = cache.exists() and cache.stat().st_mtime >= src.stat().st_mtime
     if fresh and not force:
         return cache
@@ -1019,13 +1036,21 @@ def affected(paths: list[str]) -> dict:
     }
 
 
-def _tool_version(exe: str, *args: str) -> str | None:
+def _tool_version_path(exe: str | None, *args: str) -> str | None:
+    """First line of a tool's version output, or None when it is missing.
+
+    status() must answer even on a machine with no LLVM installed, so a tool
+    that cannot be found, or that fails to run, reports as null instead of
+    exiting the way the runners do.
+    """
+    if not exe:
+        return None
     try:
         proc = subprocess.run([exe, *args], capture_output=True, text=True)
-        first = ((proc.stdout or "") + (proc.stderr or "")).strip().splitlines()
-        return first[0] if first else None
     except OSError:
         return None
+    first = ((proc.stdout or "") + (proc.stderr or "")).strip().splitlines()
+    return first[0] if first else None
 
 
 def status() -> dict:
@@ -1039,8 +1064,14 @@ def status() -> dict:
         "compile_db": cfg.compile_db.as_posix() if cfg.compile_db.exists() else None,
         "db_cached": cfg.db_cache.exists(),
         "db_stale": stale,
-        "clang_tidy": _tool_version(clang_tidy(), "--version"),
-        "clang_format": _tool_version(clang_format(), "--version"),
+        "tools": {
+            "clang_tidy": _tool_version_path(find_clang_tidy(), "--version"),
+            "clang_format": _tool_version_path(find_clang_format(), "--version"),
+            "run_clang_tidy": _tool_version_path(find_run_clang_tidy(), "--version"),
+            "clang_apply_replacements": _tool_version_path(
+                find_clang_apply_replacements(), "--version"
+            ),
+        },
         "current_session": current_session(),
         "source_roots": [d.as_posix() for d in cfg.source_roots],
         "never_fix": list(cfg.never_fix),
@@ -1119,25 +1150,60 @@ def run_hook() -> int:
 
 
 _HOOK_TEMPLATE = """#!/bin/sh
-# Installed by: uv run tidygate.py install-hook
+# Installed by: tidygate install-hook
 # Blocks a commit on clang-tidy findings or unformatted staged sources.
 root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 cd "$root" || exit 0
-exec uv run tidygate.py hook
+exec {command}
 """
+
+# How the hook reaches this tool, most specific first. The first two cover a
+# normal install (uv tool, pipx, pip); pre-commit passes no filenames and
+# always exits non-zero, which is not a tidygate failure, so it comes last.
+_HOOK_COMMANDS = (
+    "tidygate hook",
+    "uvx tidygate hook",
+    "pre-commit run tidygate --hook-stage pre-commit --all-files --verbose --fail-fast",
+)
+
+
+def hook_plan() -> dict:
+    """What install-hook would write, and whether it would work here."""
+    installed = shutil.which("tidygate")
+    notes = []
+    if installed:
+        command, status = "tidygate hook", "direct"
+    else:
+        command, status = "uvx tidygate hook", "uvx"
+        notes.append(
+            "tidygate is not on PATH; the hook will run it through uvx, which "
+            "needs network access the first time and a uv installation"
+        )
+    notes.append(
+        "this hook is outside pre-commit. If you use the pre-commit framework, "
+        "add the repo there instead and skip this command"
+    )
+    return {"command": command, "status": status, "notes": notes}
 
 
 def install_hook() -> dict:
+    plan = hook_plan()
     hooks_dir = REPO_ROOT() / ".git" / "hooks"
     if not hooks_dir.is_dir():
         _die(f"no .git/hooks directory under {REPO_ROOT().as_posix()} - is this a git checkout?")
     hook_path = hooks_dir / "pre-commit"
-    hook_path.write_text(_HOOK_TEMPLATE, encoding="utf-8", newline="\n")
+    existing = hook_path.read_text(encoding="utf-8", errors="replace") if hook_path.exists() else ""
+    if existing and "tidygate" not in existing:
+        _die(
+            f"{hook_path.as_posix()} already exists and was not written by tidygate; "
+            "move it aside first"
+        )
+    hook_path.write_text(_HOOK_TEMPLATE.format(command=plan["command"]), encoding="utf-8", newline="\n")
     try:
         hook_path.chmod(0o755)
     except OSError:
         pass
-    return {"installed": str(hook_path)}
+    return {"installed": hook_path.as_posix(), **plan}
 
 
 # --------------------------------------------------------------------------

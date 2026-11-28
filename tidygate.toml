@@ -1,9 +1,15 @@
 # tidygate.toml - repository configuration for tidygate.
 # tidygate does not build this project: it reads a compile database produced
 # by whatever already builds it (or by an LSP with export support).
+#
+# This repository has no C or C++ in it, so the demo config below only has to
+# load and resolve. The tests use their own temporary repositories.
 source_roots = ["."]
 
-# tidygate's own sources and test fixtures are never rewritten by clang-tidy.
-never_fix = [".venv/**", "tests/fixtures/**"]
-
+# Roots are scanned with rglob, so a source root of "." reaches .venv and any
+# other Python tree. There is no skip-list for non-source directories: if a
+# vendored tree ever lands here, narrow source_roots rather than excluding it.
+# clang-tidy must never rewrite anything under tests/: the fixtures exist to be
+# analysed. Whether that also applies to writes is decided in #4 once the
+# fixture layout exists.
 compile_db = "build/compile_commands.json"
