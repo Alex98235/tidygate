@@ -469,6 +469,7 @@ def _transform_command(command: str, directory: str) -> str:
     response files, whose contents are already native.
     """
     command = _DRIVE_RE.sub(r"\1\2:/", command)
+    command = command.replace("\\", "/")
 
     def expand(match: re.Match[str]) -> str:
         rsp = Path(directory) / match.group(1)
@@ -513,6 +514,14 @@ def ensure_db(force: bool = False, view_root: Path | None = None) -> Path:
     for entry in entries:
         if entry.get("command"):
             entry["command"] = _transform_command(entry["command"], entry.get("directory", ""))
+        # Normalise path separators: clang-tidy matches the source argument
+        # against the file field, and backslashes on Windows break the match
+        # when the source is passed with forward slashes (which pathlib often
+        # produces). Forward slashes are universal.
+        if entry.get("file"):
+            entry["file"] = entry["file"].replace("\\", "/")
+        if entry.get("directory"):
+            entry["directory"] = entry["directory"].replace("\\", "/")
         # Clang resolves a relative command from its working directory, which
         # the analysis runs in; anchoring it keeps relative include paths and
         # -o targets pointing at the repository. The file field stays in
@@ -676,8 +685,27 @@ def prepare_staged_view() -> StagedView:
             "could not materialise the staged files for analysis: "
             f"{(proc.stderr or proc.stdout).strip()}"
         )
+    # Copy clang-tidy configuration into the view so analysis uses the same
+    # checks as the working tree.
+    _copy_clang_config(root, scratch)
     _SCRATCH = scratch
     return StagedView(scratch, "checkout-index")
+
+
+def _copy_clang_config(from_root: Path, to_root: Path) -> None:
+    """Copy .clang-tidy and .clang-format from *from_root* into *to_root*.
+
+    clang-tidy discovers these files by walking up from the source file, and
+    the source files in the staged view live under a temp directory with no
+    ancestor config. The repository's config files must be present at the view
+    root so they apply at the same relative depth.
+    """
+    for name in (".clang-tidy", ".clang-format"):
+        src = from_root / name
+        if src.is_file():
+            dst = to_root / name
+            if not dst.exists():
+                shutil.copy2(src, dst)
 
 
 def _remove_view(view: StagedView | None) -> None:
@@ -957,6 +985,10 @@ def analyze(
         if str(Path(e["file"]).resolve()) in wanted
     ]
     (db_dir / "compile_commands.json").write_text(json.dumps(entries, indent=2), encoding="utf-8")
+    # Copy clang-tidy configuration into the database directory so
+    # run-clang-tidy (which runs its --list-checks check from the -p directory)
+    # finds the same checks the user configured.
+    _copy_clang_config(REPO_ROOT(), db_dir)
 
     recorded_files = files if files is not None else targets
     metadata = {
