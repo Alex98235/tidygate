@@ -50,6 +50,7 @@ import time
 import tomllib
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import NoReturn
 
@@ -59,6 +60,19 @@ from typing import NoReturn
 
 SOURCE_SUFFIXES = (".cpp", ".h", ".hpp")
 DEFAULT_JOBS = max(1, min(8, os.cpu_count() or 4))
+
+
+def _version() -> str:
+    """The installed distribution version, or a placeholder when run as a file.
+
+    pyproject.toml is the single source of truth: reading the installed
+    metadata avoids a second constant that can drift from it. Running the
+    module directly (uv script mode, tests) has no distribution to read.
+    """
+    try:
+        return version("tidygate")
+    except PackageNotFoundError:
+        return "0+unknown"
 
 # Repository identity. Nothing here is resolved at import time: locating the
 # repository runs git, and that must happen when a command runs, not when the
@@ -1317,6 +1331,7 @@ def status() -> dict:
     if cfg.compile_db.exists() and cfg.db_cache.exists():
         stale = cfg.db_cache.stat().st_mtime < cfg.compile_db.stat().st_mtime
     return {
+        "tidygate": _version(),
         "repo": cfg.root.as_posix(),
         "config": cfg.path.as_posix(),
         "compile_db": cfg.compile_db.as_posix() if cfg.compile_db.exists() else None,
@@ -1551,7 +1566,7 @@ def install_hook() -> dict:
 def build_mcp_server():
     from mcp.server.mcpserver import MCPServer
 
-    server = MCPServer("tidygate")
+    server = MCPServer("tidygate", version=_version())
 
     @server.tool()
     def analyze_targets(diff: bool = True, staged: bool = True, files: list[str] | None = None) -> dict:

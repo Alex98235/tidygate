@@ -156,6 +156,48 @@ A small, documented pattern language for `never_fix`:
 
 ---
 
+## MCP server
+
+tidygate can run as a stdio MCP server exposing its analysis, fixing and
+formatting as tools an agent can call directly. Requires the `mcp` extra:
+
+```bash
+# Run once
+uvx --with mcp --from git+https://github.com/Alex98235/tidygate tidygate mcp
+
+# Or install with MCP support
+uv tool install --with mcp git+https://github.com/Alex98235/tidygate
+tidygate mcp
+```
+
+### OpenCode configuration
+
+```json
+{
+  "mcp": {
+    "tidygate": {
+      "type": "local",
+      "command": ["tidygate", "mcp"],
+      "enabled": true
+    }
+  }
+}
+```
+
+Restart opencode after changing the config, since it is loaded once at startup.
+
+### Tools
+
+| Tool | Description |
+| --- | --- |
+| `analyze_targets` | Run clang-tidy. `diff=true` (default) limits to staged files and maps changed headers; `diff=false` covers the whole tree. Returns diagnostics and a fix-list. |
+| `apply_fixes_tool` | Apply the last analyze session's source-file fixes, once and serially. Refuses a stale session (HEAD moved) or a whole-tree session without `allow_all=true`. |
+| `format_sources` | Run clang-format. `check=true` (default) is a dry run; `check=false` rewrites in place. |
+| `affected_files` | Map files to the translation units and headers they affect. |
+| `status_tool` | Report compile-database freshness, tool versions and session state. |
+
+---
+
 ## Commands
 
 | Command | Description |
