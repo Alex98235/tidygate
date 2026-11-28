@@ -237,24 +237,38 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
     """Compile a slash-separated glob into a matcher for root-relative paths.
 
     ``*`` and ``?`` stop at ``/``; a ``**`` segment spans any number of
-    directories. The last segment also matches everything beneath it, so
-    ``test`` and ``test/**`` both cover the whole tree, which is what a person
-    writing an exclusion list means.
+    directories, including none. A pattern whose final segment is ``**``, or a
+    literal (wildcard-free) final segment, also covers everything beneath it:
+    ``test``, ``test/**`` and ``test/`` all mean the whole test tree, which is
+    what a person writing an exclusion list means. A final segment that does
+    contain a wildcard does not swallow subdirectories, so ``test/*.cpp`` is
+    one level only and ``*.md`` is the files at the repository root.
     """
     cached = _GLOB_CACHE.get(pattern)
     if cached is not None:
         return cached
+
     segments = [s for s in pattern.replace("\\", "/").strip("/").split("/") if s]
-    depth = [index for index, s in enumerate(segments) if s != "**"] or [0]
-    last_depth = max(depth)
+    if segments == ["**"]:
+        regex = re.compile(".*")
+        _GLOB_CACHE[pattern] = regex
+        return regex
+
+    deep_tail = bool(segments) and segments[-1] == "**"
+    if deep_tail:
+        segments = segments[:-1]
+    literal_last = bool(segments) and not any(c in segments[-1] for c in "*?")
+
     body = []
     for index, segment in enumerate(segments):
+        last = index == len(segments) - 1
         if segment == "**":
             body.append("(?:[^/]+/)*")
         else:
-            suffix = "" if index == last_depth else "/"
-            body.append(_segment_regex(segment) + suffix)
-    regex = re.compile("^" + "".join(body) + "(?:/.*)?$")
+            body.append(_segment_regex(segment) + ("" if last else "/"))
+
+    tail = "(?:/.*)?" if (deep_tail or literal_last) else ""
+    regex = re.compile("^" + "".join(body) + tail + "$")
     _GLOB_CACHE[pattern] = regex
     return regex
 
@@ -458,7 +472,12 @@ def clang_apply_replacements() -> str:
 # Compile database
 # --------------------------------------------------------------------------
 
-_DRIVE_RE = re.compile(r'(^|[\s"\'])/([A-Za-z])/')
+# MSYS2 reports POSIX drive paths (/C/...) in compile databases. The rewrite is
+# Windows-only: on a POSIX host /C/ could legitimately be a directory name.
+# The pattern matches a single-letter drive followed by real path content, so
+# -I/C/msys64/... and --sysroot=/C/sdk both convert while /usr/include does not.
+_DRIVE_RE = re.compile(r"(?<!/)/([A-Za-z])/(?=[\w.])")
+_CONVERT_DRIVES = os.name == "nt"
 _RSP_RE = re.compile(r"@([^\s]+\.rsp)")
 
 
@@ -468,7 +487,8 @@ def _transform_command(command: str, directory: str) -> str:
     Converts POSIX drive paths (/C/...) to native (C:/...) and expands
     response files, whose contents are already native.
     """
-    command = _DRIVE_RE.sub(r"\1\2:/", command)
+    if _CONVERT_DRIVES:
+        command = _DRIVE_RE.sub(r"\1:/", command)
     command = command.replace("\\", "/")
 
     def expand(match: re.Match[str]) -> str:

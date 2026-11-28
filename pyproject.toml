@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tidygate"
+description = "A clang-tidy / clang-format pre-commit gate that only complains about the lines you changed"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: C++",
+    "Topic :: Software Development :: Quality Assurance",
+]
+# The CLI has no dependencies at all: tomllib and everything else it uses is
+# in the standard library. The MCP server is opt-in because almost nobody
+# running a pre-commit hook wants an MCP server installed alongside it.
+dependencies = []
+
+[project.optional-dependencies]
+mcp = ["mcp>=2"]
+test = ["pytest>=8"]
+
+[project.scripts]
+tidygate = "tidygate:main"
+
+[project.urls]
+Homepage = "https://github.com/Alex98235/tidygate"
+
+[tool.setuptools]
+py-modules = ["tidygate"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Integration tests need a working clang-tidy and are opt-in:
+#   pytest -m integration
+addopts = "-m 'not integration'"
+markers = [
+    "integration: needs a real clang-tidy/clang-format toolchain on PATH",
+]
