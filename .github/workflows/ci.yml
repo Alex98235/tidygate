@@ -16,7 +16,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install dependencies
-        run: pip install .
+        run: pip install ".[test]"
       - name: Unit tests
         run: python -m pytest tests/ -q
       - name: Verify the CLI starts
