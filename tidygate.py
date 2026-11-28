@@ -54,32 +54,136 @@ from typing import NoReturn
 # Paths and constants
 # --------------------------------------------------------------------------
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-BUILD_DIR = REPO_ROOT / "build"
-WORK_DIR = BUILD_DIR / ".tidygate"
-DB_SRC = BUILD_DIR / "compile_commands.json"
-DB_CACHE = WORK_DIR / "compile_commands.json"
-SESSIONS_DIR = WORK_DIR / "sessions"
-CURRENT_SESSION = WORK_DIR / "current-session"
-
-SOURCE_DIRS = tuple(
-    d
-    for d in (REPO_ROOT / "src", REPO_ROOT / "include", REPO_ROOT / "test" / "tests")
-    if d.is_dir()
-)
-HEADER_FILTER = r".*[/\\]BFWM[/\\](src|include|test[/\\]tests)[/\\].*"
-# Only source files are auto-fixed. Tests are analyzed and formatted but never
-# auto-fixed: clang-tidy rewrites tokens inside CBelt's function-like macros.
-FIXABLE_DIRS = tuple(d for d in (REPO_ROOT / "src", REPO_ROOT / "include") if d.is_dir())
 SOURCE_SUFFIXES = (".cpp", ".h", ".hpp")
 DEFAULT_JOBS = max(1, min(8, os.cpu_count() or 4))
 
-_SRC_SUFFIX = SOURCE_SUFFIXES
+# Repository identity. Nothing here is resolved at import time: locating the
+# repository runs git, and that must happen when a command runs, not when the
+# module is imported (the MCP server and the tests import it too).
+ROOT_OVERRIDE: Path | None = None
 
 
 def _die(message: str) -> NoReturn:
     print(f"tidygate: {message}", file=sys.stderr)
     raise SystemExit(2)
+
+
+def _run_root() -> Path | None:
+    """The repository root, or None when it cannot be determined.
+
+    Order: an explicit ``--root``, then the enclosing git work tree. git walks
+    upwards itself, so this answers the same from any depth. The result is
+    cached once found, so it is never resolved again in the same process.
+    """
+    global ROOT_OVERRIDE
+    if ROOT_OVERRIDE is not None:
+        return ROOT_OVERRIDE
+
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=Path.cwd(),
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        _die(f"could not run git: {exc}")
+    if proc.returncode != 0:
+        return None
+    out = proc.stdout.strip()
+    if not out:
+        return None
+    ROOT_OVERRIDE = Path(out).resolve()
+    return ROOT_OVERRIDE
+
+
+def REPO_ROOT() -> Path:  # noqa: N802 - called like a constant, never assigned
+    """The repository root, or exit with an actionable message."""
+    root = _run_root()
+    if root is None:
+        _die(
+            f"no git work tree at or above {Path.cwd().as_posix()} - "
+            "run inside a repository or pass --root PATH"
+        )
+    return root
+
+
+def _set_root(root: Path | None) -> None:
+    """Pin the repository root for this process (``--root``)."""
+    global ROOT_OVERRIDE
+    ROOT_OVERRIDE = None if root is None else root.resolve()
+
+
+def config_path() -> Path:
+    return REPO_ROOT() / "tidygate.toml"
+
+
+def BUILD_DIR() -> Path:  # noqa: N802
+    return REPO_ROOT() / "build"
+
+
+def WORK_DIR() -> Path:  # noqa: N802
+    return BUILD_DIR() / ".tidygate"
+
+
+def DB_SRC() -> Path:  # noqa: N802
+    return BUILD_DIR() / "compile_commands.json"
+
+
+def DB_CACHE() -> Path:  # noqa: N802
+    return WORK_DIR() / "compile_commands.json"
+
+
+def SESSIONS_DIR() -> Path:  # noqa: N802
+    return WORK_DIR() / "sessions"
+
+
+def CURRENT_SESSION() -> Path:  # noqa: N802
+    return WORK_DIR() / "current-session"
+
+
+def SOURCE_DIRS() -> tuple[Path, ...]:  # noqa: N802
+    root = REPO_ROOT()
+    return tuple(
+        d
+        for d in (root / "src", root / "include", root / "test" / "tests")
+        if d.is_dir()
+    )
+
+
+def FIXABLE_DIRS() -> tuple[Path, ...]:  # noqa: N802
+    """Only source files are auto-fixed.
+
+    Tests are analyzed and formatted but never auto-fixed by default: some
+    codebases use function-like macros that clang-tidy rewrites into broken
+    code. The exclusion list becomes configuration in the config lift.
+    """
+    root = REPO_ROOT()
+    return tuple(d for d in (root / "src", root / "include") if d.is_dir())
+
+
+def HEADER_FILTER() -> str:  # noqa: N802
+    """Regex handed to clang-tidy's -header-filter.
+
+    Derived from the source roots rather than written out by hand: a filter
+    that disagrees with the root list silently drops findings from headers the
+    tool was told to watch. Becomes generated config in the config lift.
+    """
+    root = REPO_ROOT()
+    parts = []
+    for directory in SOURCE_DIRS():
+        rel = directory.relative_to(root)
+        if len(rel.parts) > 1:
+            # A pattern ending in [/\\]* also covers paths directly inside it.
+            parts.append(r"[/\\]".join(re.escape(part) for part in rel.parts))
+        else:
+            parts.append(re.escape(rel.as_posix()))
+    if not parts:
+        return ""
+    return r".*[/\\](" + "|".join(parts) + r")([/\\].*)?$"
+
+
+_SRC_SUFFIX = SOURCE_SUFFIXES
 
 
 # --------------------------------------------------------------------------
@@ -144,20 +248,21 @@ def _transform_command(command: str, directory: str) -> str:
 
 def ensure_db(force: bool = False) -> Path:
     """Return a clang-tidy friendly compile database, regenerating if stale."""
-    if not DB_SRC.exists():
-        _die(f"missing {DB_SRC} - run `tidygate build` first")
-    fresh = DB_CACHE.exists() and DB_CACHE.stat().st_mtime >= DB_SRC.stat().st_mtime
+    src, cache, work = DB_SRC(), DB_CACHE(), WORK_DIR()
+    if not src.exists():
+        _die(f"missing {src} - generate a compile database first (`tidygate build` does)")
+    fresh = cache.exists() and cache.stat().st_mtime >= src.stat().st_mtime
     if fresh and not force:
-        return DB_CACHE
+        return cache
 
-    entries = json.loads(DB_SRC.read_text(encoding="utf-8-sig"))
+    entries = json.loads(src.read_text(encoding="utf-8-sig"))
     for entry in entries:
         if entry.get("command"):
             entry["command"] = _transform_command(entry["command"], entry.get("directory", ""))
 
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
-    DB_CACHE.write_text(json.dumps(entries, indent=2), encoding="utf-8")
-    return DB_CACHE
+    work.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+    return cache
 
 
 def _db_entries() -> list[dict]:
@@ -174,7 +279,7 @@ def _db_tus() -> set[Path]:
 
 
 def _git(*args: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=REPO_ROOT, capture_output=True, text=True)
+    proc = subprocess.run(["git", *args], cwd=REPO_ROOT(), capture_output=True, text=True)
     return proc.stdout
 
 
@@ -221,33 +326,34 @@ def changed_files(staged: bool) -> list[str]:
 
 
 def _abs(rel: str) -> Path:
+    root = REPO_ROOT()
     path = Path(rel)
-    return (path if path.is_absolute() else REPO_ROOT / path).resolve()
+    return (path if path.is_absolute() else root / path).resolve()
 
 
 def _rel(path: str | Path) -> str:
     """Display a path relative to the repo root when possible."""
     try:
-        return Path(path).resolve().relative_to(REPO_ROOT).as_posix()
+        return Path(path).resolve().relative_to(REPO_ROOT()).as_posix()
     except (OSError, ValueError):
         return str(path)
 
 
 def _in_source_tree(path: Path) -> bool:
-    return any(path == d or d in path.parents for d in SOURCE_DIRS)
+    return any(path == d or d in path.parents for d in SOURCE_DIRS())
 
 
 def _is_fixable(path: str) -> bool:
-    """True when a path may be auto-fixed (under src/ or include/)."""
+    """True when a path may be auto-fixed (under a configured fixable root)."""
     try:
         resolved = Path(path).resolve()
     except OSError:
         return False
-    return any(resolved == d or d in resolved.parents for d in FIXABLE_DIRS)
+    return any(resolved == d or d in resolved.parents for d in FIXABLE_DIRS())
 
 
 def _iter_source_files():
-    for directory in SOURCE_DIRS:
+    for directory in SOURCE_DIRS():
         for path in directory.rglob("*"):
             if path.suffix in _SRC_SUFFIX:
                 yield path.resolve()
@@ -271,7 +377,7 @@ def _build_include_graph() -> dict[Path, set[Path]]:
         for inc in _INCLUDE_RE.findall(text):
             dep = (source.parent / inc)
             if not dep.exists():
-                for root in (*SOURCE_DIRS, REPO_ROOT):
+                for root in (*SOURCE_DIRS(), REPO_ROOT()):
                     if (root / inc).exists():
                         dep = root / inc
                         break
@@ -447,7 +553,7 @@ def analyze(
     wanted = {str(Path(t).resolve()) for t in targets}
 
     session_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
-    session = SESSIONS_DIR / session_id
+    session = SESSIONS_DIR() / session_id
     fixes_dir = session / "fixes"
     db_dir = session / "db"
     fixes_dir.mkdir(parents=True, exist_ok=True)
@@ -471,19 +577,19 @@ def analyze(
         "-p",
         str(db_dir),
         f"-export-fixes={fixes_dir}{os.sep}",
-        f"-header-filter={HEADER_FILTER}",
+        f"-header-filter={HEADER_FILTER()}",
         "-j",
         str(jobs),
     ]
-    proc = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=REPO_ROOT(), capture_output=True, text=True)
     output = (proc.stdout or "") + (proc.stderr or "")
     diagnostics = _parse_diagnostics(output)
 
     yamls = list(fixes_dir.glob("*.yaml"))
     fix_files = _yaml_fix_files(fixes_dir)
 
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
-    CURRENT_SESSION.write_text(session_id, encoding="utf-8")
+    WORK_DIR().mkdir(parents=True, exist_ok=True)
+    CURRENT_SESSION().write_text(session_id, encoding="utf-8")
 
     return {
         "session": session_id,
@@ -497,8 +603,8 @@ def analyze(
 
 
 def current_session() -> str | None:
-    if CURRENT_SESSION.exists():
-        value = CURRENT_SESSION.read_text(encoding="utf-8").strip()
+    if CURRENT_SESSION().exists():
+        value = CURRENT_SESSION().read_text(encoding="utf-8").strip()
         return value or None
     return None
 
@@ -531,7 +637,7 @@ def apply_fixes(session_id: str | None = None, allow_all: bool = False) -> dict:
     session_id = session_id or current_session()
     if not session_id:
         _die("no session to fix - run `analyze` first")
-    session = SESSIONS_DIR / session_id
+    session = SESSIONS_DIR() / session_id
     fixes_dir = session / "fixes"
     if not fixes_dir.is_dir():
         _die(f"session {session_id} has no fixes directory")
@@ -592,7 +698,7 @@ def apply_fixes(session_id: str | None = None, allow_all: bool = False) -> dict:
 
     proc = subprocess.run(
         [clang_apply_replacements(), "-ignore-insert-conflict", str(staging)],
-        cwd=REPO_ROOT,
+        cwd=REPO_ROOT(),
         capture_output=True,
         text=True,
     )
@@ -620,7 +726,7 @@ def format_files(targets: list[str], check: bool = False, jobs: int = DEFAULT_JO
     def needs_format(path: str) -> tuple[str, int]:
         proc = subprocess.run(
             [exe, "--dry-run", "-Werror", path],
-            cwd=REPO_ROOT,
+            cwd=REPO_ROOT(),
             capture_output=True,
             text=True,
         )
@@ -638,7 +744,7 @@ def format_files(targets: list[str], check: bool = False, jobs: int = DEFAULT_JO
         def rewrite(path: str) -> int:
             proc = subprocess.run(
                 [exe, "-i", path],
-                cwd=REPO_ROOT,
+                cwd=REPO_ROOT(),
                 capture_output=True,
                 text=True,
             )
@@ -657,7 +763,7 @@ def format_files(targets: list[str], check: bool = False, jobs: int = DEFAULT_JO
 
 def do_build() -> dict:
     proc = subprocess.run(
-        ["cmake", "--build", "build"], cwd=REPO_ROOT, capture_output=True, text=True
+        ["cmake", "--build", "build"], cwd=REPO_ROOT(), capture_output=True, text=True
     )
     tail = "\n".join(((proc.stdout or "") + (proc.stderr or "")).splitlines()[-15:])
     if proc.returncode == 0:
@@ -689,17 +795,17 @@ def _tool_version(exe: str, *args: str) -> str | None:
 
 def status() -> dict:
     stale = None
-    if DB_SRC.exists() and DB_CACHE.exists():
-        stale = DB_CACHE.stat().st_mtime < DB_SRC.stat().st_mtime
+    if DB_SRC().exists() and DB_CACHE().exists():
+        stale = DB_CACHE().stat().st_mtime < DB_SRC().stat().st_mtime
     return {
-        "repo": str(REPO_ROOT),
-        "compile_db": str(DB_SRC) if DB_SRC.exists() else None,
-        "db_cached": DB_CACHE.exists(),
+        "repo": str(REPO_ROOT()),
+        "compile_db": str(DB_SRC()) if DB_SRC().exists() else None,
+        "db_cached": DB_CACHE().exists(),
         "db_stale": stale,
         "clang_tidy": _tool_version(clang_tidy(), "--version"),
         "clang_format": _tool_version(clang_format(), "--version"),
         "current_session": current_session(),
-        "source_dirs": [str(d) for d in SOURCE_DIRS],
+        "source_dirs": [str(d) for d in SOURCE_DIRS()],
     }
 
 
@@ -781,9 +887,9 @@ exec uv run tidygate.py hook
 
 
 def install_hook() -> dict:
-    hooks_dir = REPO_ROOT / ".git" / "hooks"
+    hooks_dir = REPO_ROOT() / ".git" / "hooks"
     if not hooks_dir.is_dir():
-        _die("no .git/hooks directory - is this a git checkout?")
+        _die(f"no .git/hooks directory under {REPO_ROOT().as_posix()} - is this a git checkout?")
     hook_path = hooks_dir / "pre-commit"
     hook_path.write_text(_HOOK_TEMPLATE, encoding="utf-8", newline="\n")
     try:
@@ -877,6 +983,12 @@ def _emit(payload: dict) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="tidygate", description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS, help="parallel jobs (default: %(default)s)")
+    parser.add_argument(
+        "--root",
+        metavar="PATH",
+        default=None,
+        help="repository root (default: the enclosing git work tree)",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_analyze = sub.add_parser("analyze", help="run clang-tidy, export fixes (no writes)")
@@ -915,6 +1027,10 @@ def main(argv: list[str] | None = None) -> int:
     p_affected.add_argument("paths", nargs="+")
 
     args = parser.parse_args(argv)
+    _set_root(Path(args.root) if args.root else None)
+    # Resolve the repository once, before any command runs, so a failure here
+    # is one clear message instead of whichever function happened to call git.
+    REPO_ROOT()
 
     if args.command == "mcp":
         build_mcp_server().run()
