@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["mcp>=2"]
 # ///
-"""bfwm-tidy - clang-tidy / clang-format driver for BFWM.
+"""tidygate - clang-tidy / clang-format driver for BFWM.
 
 Why this exists
 ---------------
@@ -31,8 +31,8 @@ analyzed instead - a header-only change is still covered.
 
 The same engine is exposed as a CLI and as a stdio MCP server:
 
-    uv run scripts/bfwm_tidy.py <command> ...
-    uv run scripts/bfwm_tidy.py mcp
+    uv run tidygate.py <command> ...
+    uv run tidygate.py mcp
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ from typing import NoReturn
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUILD_DIR = REPO_ROOT / "build"
-WORK_DIR = BUILD_DIR / ".bfwm-tidy"
+WORK_DIR = BUILD_DIR / ".tidygate"
 DB_SRC = BUILD_DIR / "compile_commands.json"
 DB_CACHE = WORK_DIR / "compile_commands.json"
 SESSIONS_DIR = WORK_DIR / "sessions"
@@ -78,7 +78,7 @@ _SRC_SUFFIX = SOURCE_SUFFIXES
 
 
 def _die(message: str) -> NoReturn:
-    print(f"bfwm-tidy: {message}", file=sys.stderr)
+    print(f"tidygate: {message}", file=sys.stderr)
     raise SystemExit(2)
 
 
@@ -145,7 +145,7 @@ def _transform_command(command: str, directory: str) -> str:
 def ensure_db(force: bool = False) -> Path:
     """Return a clang-tidy friendly compile database, regenerating if stale."""
     if not DB_SRC.exists():
-        _die(f"missing {DB_SRC} - run `bfwm-tidy build` first")
+        _die(f"missing {DB_SRC} - run `tidygate build` first")
     fresh = DB_CACHE.exists() and DB_CACHE.stat().st_mtime >= DB_SRC.stat().st_mtime
     if fresh and not force:
         return DB_CACHE
@@ -586,7 +586,7 @@ def apply_fixes(session_id: str | None = None, allow_all: bool = False) -> dict:
                     f"refusing to modify {_rel(path)}: it is no longer staged - re-run analyze"
                 )
 
-    print(f"bfwm-tidy: applying {applied} fix file(s); will modify:", file=sys.stderr)
+    print(f"tidygate: applying {applied} fix file(s); will modify:", file=sys.stderr)
     for path in targets:
         print(f"  {_rel(path)}", file=sys.stderr)
 
@@ -745,7 +745,7 @@ def run_hook() -> int:
         return 0
 
     print("", file=sys.stderr)
-    print("bfwm-tidy: commit blocked", file=sys.stderr)
+    print("tidygate: commit blocked", file=sys.stderr)
     if filtered:
         n_total = len(result["diagnostics"])
         n_scope_filtered = n_total - n_pre_hunk
@@ -765,18 +765,18 @@ def run_hook() -> int:
         for path in fmt["files"][:20]:
             print(f"    {path}", file=sys.stderr)
     print("", file=sys.stderr)
-    print("  review then apply fixes:  uv run scripts/bfwm_tidy.py fix", file=sys.stderr)
-    print("  apply formatting:         uv run scripts/bfwm_tidy.py format --write", file=sys.stderr)
+    print("  review then apply fixes:  uv run tidygate.py fix", file=sys.stderr)
+    print("  apply formatting:         uv run tidygate.py format --write", file=sys.stderr)
     print("  re-stage and commit again.", file=sys.stderr)
     return 1
 
 
 _HOOK_TEMPLATE = """#!/bin/sh
-# Installed by: uv run scripts/bfwm_tidy.py install-hook
+# Installed by: uv run tidygate.py install-hook
 # Blocks a commit on clang-tidy findings or unformatted staged sources.
 root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 cd "$root" || exit 0
-exec uv run scripts/bfwm_tidy.py hook
+exec uv run tidygate.py hook
 """
 
 
@@ -801,7 +801,7 @@ def install_hook() -> dict:
 def build_mcp_server():
     from mcp.server.mcpserver import MCPServer
 
-    server = MCPServer("bfwm-tidy")
+    server = MCPServer("tidygate")
 
     @server.tool()
     def analyze_targets(diff: bool = True, staged: bool = True, files: list[str] | None = None) -> dict:
@@ -875,7 +875,7 @@ def _emit(payload: dict) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="bfwm-tidy", description=(__doc__ or "").splitlines()[0])
+    parser = argparse.ArgumentParser(prog="tidygate", description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS, help="parallel jobs (default: %(default)s)")
     sub = parser.add_subparsers(dest="command", required=True)
 
