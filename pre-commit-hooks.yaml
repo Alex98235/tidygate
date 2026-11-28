@@ -5,7 +5,7 @@
 #
 #   repos:
 #     - repo: https://github.com/Alex98235/tidygate
-#       rev: v0.1.0  # pick a tag
+#       rev: v0.1.2  # pick a tag
 #       hooks:
 #         - id: tidygate
 #

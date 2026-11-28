@@ -30,7 +30,7 @@ tidygate hook
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/Alex98235/tidygate
-    rev: v0.1.1
+    rev: v0.1.2
     hooks:
       - id: tidygate
 ```
@@ -52,7 +52,7 @@ installing again at an explicit ref:
 
 ```bash
 # An exact release
-uv tool install --force git+https://github.com/Alex98235/tidygate@v0.1.1
+uv tool install --force git+https://github.com/Alex98235/tidygate@v0.1.2
 
 # The latest commit on main
 uv tool install --force git+https://github.com/Alex98235/tidygate
