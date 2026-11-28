@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["mcp>=2"]
 # ///
-"""tidygate - clang-tidy / clang-format driver for BFWM.
+"""tidygate - a clang-tidy / clang-format pre-commit gate.
 
 Why this exists
 ---------------
@@ -16,9 +16,10 @@ This tool splits the work the way LLVM's own `run-clang-tidy` does:
 
   * analyze - runs every target translation unit in parallel, each with
     ``--export-fixes`` into its own file. Analysis never writes source.
-  * fix     - applies the *source-file* replacements (``src/``, ``include/``)
-    once, serially, with ``clang-apply-replacements`` (dedupes identical header
-    fixes). Test files are never auto-fixed.
+  * fix     - applies the source-file replacements once, serially, with
+    ``clang-apply-replacements`` (dedupes identical header fixes). Paths on
+    the configured never-fix list are skipped; clang-tidy can rewrite tokens
+    inside function-like macros and break code that compiled before.
   * format  - runs clang-format, one process per file, in parallel.
 
 Scoping
@@ -45,6 +46,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -114,76 +116,293 @@ def _set_root(root: Path | None) -> None:
     ROOT_OVERRIDE = None if root is None else root.resolve()
 
 
+_CONFIG: Config | None = None
+
+
+def CFG() -> Config:  # noqa: N802 - called like a constant, cached, never assigned
+    """The loaded configuration, read once per process."""
+    global _CONFIG
+    if _CONFIG is None:
+        _CONFIG = load_config()
+    return _CONFIG
+
+
+def _reset_config(config: Config | None = None) -> None:
+    """Drop the cached configuration (tests, and --root handling)."""
+    global _CONFIG
+    _CONFIG = config
+
+
 def config_path() -> Path:
-    return REPO_ROOT() / "tidygate.toml"
+    return REPO_ROOT() / CONFIG_NAME
 
 
 def BUILD_DIR() -> Path:  # noqa: N802
     return REPO_ROOT() / "build"
 
 
-def WORK_DIR() -> Path:  # noqa: N802
-    return BUILD_DIR() / ".tidygate"
+def PROJECT_HINT() -> str:  # noqa: N802
+    """What produced the compile database, in the user's own terms.
+
+    tidygate never runs a build system. The default wording says so, and a
+    project that builds differently can override it in the config.
+    """
+    return getattr(CFG(), "project_hint", "") or "generate a compile database first"
 
 
-def DB_SRC() -> Path:  # noqa: N802
-    return BUILD_DIR() / "compile_commands.json"
+
+# --------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------
+#
+# One file, <root>/tidygate.toml, resolved once per process. Nothing is
+# discovered by walking upwards: the git toplevel is the anchor, and a caller
+# outside a work tree passes --root. A gate that silently matches no files
+# looks exactly like a gate that passes, so every path rule below is checked
+# when the config loads rather than when a target list comes back empty.
+
+CONFIG_NAME = "tidygate.toml"
+
+CONFIG_TEMPLATE = """\
+# tidygate.toml - repository configuration for tidygate.
+# Every path is relative to the repository root (the git toplevel) and may not
+# escape it. Only the keys you need have to be present.
+
+# Roots scanned for sources. Each must exist.
+source_roots = ["src", "include"]
+
+# Paths inside source_roots that are analysed and formatted but never written.
+# `*` does not cross a directory separator; `**` does. So "test/**" covers the
+# whole test tree, while "test/*.cpp" is only the files directly inside it.
+never_fix = []
+
+# clang-tidy's -header-filter. Generated from source_roots when absent.
+# header_filter = '.*[/\\\\](src|include)([/\\\\].*)?$'
+
+# File suffixes treated as C/C++ sources.
+# suffixes = [".cpp", ".h", ".hpp", ".cc", ".cxx", ".hh"]
+
+# Compile database, relative to the root. tidygate never builds your project.
+compile_db = "build/compile_commands.json"
+
+# Where sessions and the transformed database are kept. Under the compile
+# database's directory unless you say otherwise.
+# work_dir = "build/.tidygate"
+"""
 
 
-def DB_CACHE() -> Path:  # noqa: N802
-    return WORK_DIR() / "compile_commands.json"
+class Config:
+    """Resolved configuration. Built by :func:`load_config`, never by hand."""
+
+    __slots__ = (
+        "path",
+        "root",
+        "source_roots",
+        "never_fix",
+        "header_filter",
+        "suffixes",
+        "compile_db",
+        "db_cache",
+        "work_dir",
+        "sessions_dir",
+        "current_session",
+    )
+
+    def __init__(self, **fields: object) -> None:
+        for name in self.__slots__:
+            setattr(self, name, fields[name])
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return f"<Config {self.path}>"
 
 
-def SESSIONS_DIR() -> Path:  # noqa: N802
-    return WORK_DIR() / "sessions"
+# --- globs ---------------------------------------------------------------
+#
+# The pattern language is deliberately small and documented: `*` and `?` stop
+# at a directory separator, `**` crosses them. fnmatch cannot express that (it
+# maps `**` onto `*`), and PurePath.full_match needs 3.13, so the matcher is
+# written out here and covered by its own tests.
+
+_GLOB_CACHE: dict[str, re.Pattern[str]] = {}
 
 
-def CURRENT_SESSION() -> Path:  # noqa: N802
-    return WORK_DIR() / "current-session"
+def _segment_regex(segment: str) -> str:
+    out = []
+    for char in segment:
+        if char == "*":
+            out.append(r"[^/]*")
+        elif char == "?":
+            out.append(r"[^/]")
+        else:
+            out.append(re.escape(char))
+    return "".join(out)
 
 
-def SOURCE_DIRS() -> tuple[Path, ...]:  # noqa: N802
-    root = REPO_ROOT()
-    return tuple(
-        d
-        for d in (root / "src", root / "include", root / "test" / "tests")
-        if d.is_dir()
+def _glob_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a slash-separated glob into a matcher for root-relative paths.
+
+    ``*`` and ``?`` stop at ``/``; a ``**`` segment spans any number of
+    directories. The last segment also matches everything beneath it, so
+    ``test`` and ``test/**`` both cover the whole tree, which is what a person
+    writing an exclusion list means.
+    """
+    cached = _GLOB_CACHE.get(pattern)
+    if cached is not None:
+        return cached
+    segments = [s for s in pattern.replace("\\", "/").strip("/").split("/") if s]
+    depth = [index for index, s in enumerate(segments) if s != "**"] or [0]
+    last_depth = max(depth)
+    body = []
+    for index, segment in enumerate(segments):
+        if segment == "**":
+            body.append("(?:[^/]+/)*")
+        else:
+            suffix = "" if index == last_depth else "/"
+            body.append(_segment_regex(segment) + suffix)
+    regex = re.compile("^" + "".join(body) + "(?:/.*)?$")
+    _GLOB_CACHE[pattern] = regex
+    return regex
+
+
+def glob_match(pattern: str, relpath: str) -> bool:
+    """True when *relpath* (POSIX, root-relative) matches *pattern*."""
+    return _glob_regex(pattern).match(relpath.replace("\\", "/").strip("/")) is not None
+
+
+# --- loading -------------------------------------------------------------
+
+
+def _config_error(path: Path, key: str, problem: str) -> NoReturn:
+    _die(f"{path.as_posix()}: {key} {problem}")
+
+
+def _as_str_list(path: Path, key: str, value: object) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        _config_error(path, key, "must be a list of strings")
+    return list(value)
+
+
+def _resolve_inside(path: Path, root: Path, key: str, value: str) -> Path:
+    """Resolve *value* against *root*, refusing anything that escapes it."""
+    candidate = Path(value)
+    resolved = (candidate if candidate.is_absolute() else root / candidate).resolve()
+    if resolved != root and root not in resolved.parents:
+        _config_error(path, key, f"points outside the repository: {value!r}")
+    return resolved
+
+
+def load_config(root: Path | None = None, path: Path | None = None) -> Config:
+    """Read and validate <root>/tidygate.toml.
+
+    Exits 2, naming the file and the key, for anything that would make the
+    gate examine the wrong files.
+    """
+    root = (root or REPO_ROOT()).resolve()
+    cfg_path = path or (root / CONFIG_NAME)
+    if not cfg_path.is_file():
+        _die(
+            f"no {CONFIG_NAME} at {cfg_path.as_posix()} - "
+            "run `tidygate init` to write one"
+        )
+
+    try:
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        _die(f"{cfg_path.as_posix()}: {exc}")
+    except OSError as exc:
+        _die(f"{cfg_path.as_posix()}: {exc}")
+
+    roots_raw = data.get("source_roots")
+    if not roots_raw:
+        _config_error(cfg_path, "source_roots", "must list at least one directory")
+    source_roots = []
+    for entry in _as_str_list(cfg_path, "source_roots", roots_raw):
+        directory = _resolve_inside(cfg_path, root, "source_roots", entry)
+        if not directory.is_dir():
+            _config_error(
+                cfg_path, "source_roots", f"names a directory that does not exist: {entry!r}"
+            )
+        source_roots.append(directory)
+
+    never_fix = _as_str_list(cfg_path, "never_fix", data.get("never_fix", []))
+    for pattern in never_fix:
+        if not pattern.strip():
+            _config_error(cfg_path, "never_fix", "contains an empty pattern")
+        if pattern.startswith("/"):
+            _config_error(
+                cfg_path, "never_fix", f"must be root-relative, not absolute: {pattern!r}"
+            )
+
+    suffixes = tuple(
+        _as_str_list(cfg_path, "suffixes", data.get("suffixes", list(SOURCE_SUFFIXES)))
+    )
+    bad = [s for s in suffixes if not s.startswith(".")]
+    if bad:
+        _config_error(cfg_path, "suffixes", f"entries must start with a dot: {bad}")
+
+    compile_db = data.get("compile_db", "build/compile_commands.json")
+    if not isinstance(compile_db, str):
+        _config_error(cfg_path, "compile_db", "must be a string path")
+    compile_db_path = _resolve_inside(cfg_path, root, "compile_db", compile_db)
+
+    work_raw = data.get("work_dir")
+    if work_raw is None:
+        work_dir = compile_db_path.parent / ".tidygate"
+    elif isinstance(work_raw, str):
+        work_dir = _resolve_inside(cfg_path, root, "work_dir", work_raw)
+    else:
+        _config_error(cfg_path, "work_dir", "must be a string path")
+
+    header_filter = data.get("header_filter")
+    if header_filter is None:
+        header_filter = make_header_filter(root, tuple(source_roots))
+    elif not isinstance(header_filter, str):
+        _config_error(cfg_path, "header_filter", "must be a string regex")
+    else:
+        try:
+            re.compile(header_filter)
+        except re.error as exc:
+            _config_error(cfg_path, "header_filter", f"is not a valid regex: {exc}")
+
+    return Config(
+        path=cfg_path,
+        root=root,
+        source_roots=tuple(source_roots),
+        never_fix=tuple(never_fix),
+        header_filter=header_filter,
+        suffixes=suffixes,
+        compile_db=compile_db_path,
+        db_cache=work_dir / "compile_commands.json",
+        work_dir=work_dir,
+        sessions_dir=work_dir / "sessions",
+        current_session=work_dir / "current-session",
     )
 
 
-def FIXABLE_DIRS() -> tuple[Path, ...]:  # noqa: N802
-    """Only source files are auto-fixed.
+def make_header_filter(root: Path, source_roots: tuple[Path, ...]) -> str:
+    """Build clang-tidy's -header-filter from the source roots.
 
-    Tests are analyzed and formatted but never auto-fixed by default: some
-    codebases use function-like macros that clang-tidy rewrites into broken
-    code. The exclusion list becomes configuration in the config lift.
+    Anything inside a root matches, including a file sitting directly in it:
+    the trailing part is optional, because requiring a separator after the root
+    silently drops headers at the top of the tree.
     """
-    root = REPO_ROOT()
-    return tuple(d for d in (root / "src", root / "include") if d.is_dir())
-
-
-def HEADER_FILTER() -> str:  # noqa: N802
-    """Regex handed to clang-tidy's -header-filter.
-
-    Derived from the source roots rather than written out by hand: a filter
-    that disagrees with the root list silently drops findings from headers the
-    tool was told to watch. Becomes generated config in the config lift.
-    """
-    root = REPO_ROOT()
     parts = []
-    for directory in SOURCE_DIRS():
+    for directory in source_roots:
         rel = directory.relative_to(root)
-        if len(rel.parts) > 1:
-            # A pattern ending in [/\\]* also covers paths directly inside it.
-            parts.append(r"[/\\]".join(re.escape(part) for part in rel.parts))
-        else:
-            parts.append(re.escape(rel.as_posix()))
+        parts.append(r"[/\\]".join(re.escape(part) for part in rel.parts))
     if not parts:
         return ""
     return r".*[/\\](" + "|".join(parts) + r")([/\\].*)?$"
 
 
-_SRC_SUFFIX = SOURCE_SUFFIXES
+def init_config(root: Path | None = None) -> dict:
+    """Write CONFIG_TEMPLATE, refusing to overwrite an existing config."""
+    root = (root or REPO_ROOT()).resolve()
+    path = root / CONFIG_NAME
+    if path.exists():
+        _die(f"{path.as_posix()} already exists")
+    path.write_text(CONFIG_TEMPLATE, encoding="utf-8", newline="\n")
+    return {"written": path.as_posix()}
 
 
 # --------------------------------------------------------------------------
@@ -248,9 +467,10 @@ def _transform_command(command: str, directory: str) -> str:
 
 def ensure_db(force: bool = False) -> Path:
     """Return a clang-tidy friendly compile database, regenerating if stale."""
-    src, cache, work = DB_SRC(), DB_CACHE(), WORK_DIR()
+    cfg = CFG()
+    src, cache, work = cfg.compile_db, cfg.db_cache, cfg.work_dir
     if not src.exists():
-        _die(f"missing {src} - generate a compile database first (`tidygate build` does)")
+        _die(f"missing {cfg.compile_db.as_posix()} - {PROJECT_HINT()}")
     fresh = cache.exists() and cache.stat().st_mtime >= src.stat().st_mtime
     if fresh and not force:
         return cache
@@ -340,22 +560,45 @@ def _rel(path: str | Path) -> str:
 
 
 def _in_source_tree(path: Path) -> bool:
-    return any(path == d or d in path.parents for d in SOURCE_DIRS())
+    return any(path == d or d in path.parents for d in CFG().source_roots)
+
+
+def _fixable(path: Path) -> bool:
+    """True when a path may be written: inside a source root, not excluded.
+
+    This is the single place the write rule lives. Two overlapping lists of
+    roots would let the tool rewrite a file it never analysed; one root list
+    plus an exclusion list cannot.
+    """
+    cfg = CFG()
+    inside = any(path == d or d in path.parents for d in cfg.source_roots)
+    if not inside:
+        return False
+    rel = _rel_to(path, cfg.root)
+    return not any(glob_match(pattern, rel) for pattern in cfg.never_fix)
 
 
 def _is_fixable(path: str) -> bool:
-    """True when a path may be auto-fixed (under a configured fixable root)."""
+    """String-path wrapper around :func:`_fixable`."""
     try:
         resolved = Path(path).resolve()
     except OSError:
         return False
-    return any(resolved == d or d in resolved.parents for d in FIXABLE_DIRS())
+    return _fixable(resolved)
+
+
+def _rel_to(path: Path, root: Path) -> str:
+    """A path relative to *root* in POSIX form, or the absolute POSIX path."""
+    try:
+        return path.resolve().relative_to(root).as_posix()
+    except (OSError, ValueError):
+        return path.as_posix()
 
 
 def _iter_source_files():
-    for directory in SOURCE_DIRS():
+    for directory in CFG().source_roots:
         for path in directory.rglob("*"):
-            if path.suffix in _SRC_SUFFIX:
+            if path.suffix in CFG().suffixes:
                 yield path.resolve()
 
 
@@ -377,7 +620,7 @@ def _build_include_graph() -> dict[Path, set[Path]]:
         for inc in _INCLUDE_RE.findall(text):
             dep = (source.parent / inc)
             if not dep.exists():
-                for root in (*SOURCE_DIRS(), REPO_ROOT()):
+                for root in (*CFG().source_roots, CFG().root):
                     if (root / inc).exists():
                         dep = root / inc
                         break
@@ -434,7 +677,7 @@ def resolve_targets(
     headers: set[Path] = set()
 
     for path in changed:
-        if not _in_source_tree(path) or path.suffix not in SOURCE_SUFFIXES:
+        if not _in_source_tree(path) or path.suffix not in CFG().suffixes:
             continue
         fmt.add(path)
         if path.suffix == ".cpp" and path in tus_in_db:
@@ -553,7 +796,7 @@ def analyze(
     wanted = {str(Path(t).resolve()) for t in targets}
 
     session_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
-    session = SESSIONS_DIR() / session_id
+    session = CFG().sessions_dir / session_id
     fixes_dir = session / "fixes"
     db_dir = session / "db"
     fixes_dir.mkdir(parents=True, exist_ok=True)
@@ -577,7 +820,7 @@ def analyze(
         "-p",
         str(db_dir),
         f"-export-fixes={fixes_dir}{os.sep}",
-        f"-header-filter={HEADER_FILTER()}",
+        f"-header-filter={CFG().header_filter}",
         "-j",
         str(jobs),
     ]
@@ -588,8 +831,8 @@ def analyze(
     yamls = list(fixes_dir.glob("*.yaml"))
     fix_files = _yaml_fix_files(fixes_dir)
 
-    WORK_DIR().mkdir(parents=True, exist_ok=True)
-    CURRENT_SESSION().write_text(session_id, encoding="utf-8")
+    CFG().work_dir.mkdir(parents=True, exist_ok=True)
+    CFG().current_session.write_text(session_id, encoding="utf-8")
 
     return {
         "session": session_id,
@@ -603,8 +846,9 @@ def analyze(
 
 
 def current_session() -> str | None:
-    if CURRENT_SESSION().exists():
-        value = CURRENT_SESSION().read_text(encoding="utf-8").strip()
+    path = CFG().current_session
+    if path.exists():
+        value = path.read_text(encoding="utf-8").strip()
         return value or None
     return None
 
@@ -625,9 +869,10 @@ def _session_metadata(session: Path) -> dict:
 def apply_fixes(session_id: str | None = None, allow_all: bool = False) -> dict:
     """Apply an analyze session's fix-list once, serially.
 
-    Only replacements targeting source files (``src/``, ``include/``) are
-    applied. Test files are analyzed but never auto-fixed: clang-tidy rewrites
-    tokens inside CBelt's function-like macros and breaks the build. Fix test
+    Only replacements inside a configured source root and not matching a
+    never-fix pattern are applied. Paths on that list are analyzed and
+    formatted but never written: clang-tidy can rewrite tokens inside
+    function-like macros and break code that compiled before. Fix those
     findings by hand (or NOLINT them).
 
     Refuses when the session is stale (HEAD moved), when it was produced with
@@ -637,7 +882,7 @@ def apply_fixes(session_id: str | None = None, allow_all: bool = False) -> dict:
     session_id = session_id or current_session()
     if not session_id:
         _die("no session to fix - run `analyze` first")
-    session = SESSIONS_DIR() / session_id
+    session = CFG().sessions_dir / session_id
     fixes_dir = session / "fixes"
     if not fixes_dir.is_dir():
         _die(f"session {session_id} has no fixes directory")
@@ -761,16 +1006,6 @@ def format_files(targets: list[str], check: bool = False, jobs: int = DEFAULT_JO
     }
 
 
-def do_build() -> dict:
-    proc = subprocess.run(
-        ["cmake", "--build", "build"], cwd=REPO_ROOT(), capture_output=True, text=True
-    )
-    tail = "\n".join(((proc.stdout or "") + (proc.stderr or "")).splitlines()[-15:])
-    if proc.returncode == 0:
-        ensure_db(force=True)
-    return {"returncode": proc.returncode, "tail": tail}
-
-
 def affected(paths: list[str]) -> dict:
     resolved = [_abs(p) for p in paths]
     changed_headers = {p for p in resolved if p.suffix in (".h", ".hpp")}
@@ -794,18 +1029,24 @@ def _tool_version(exe: str, *args: str) -> str | None:
 
 
 def status() -> dict:
+    cfg = CFG()
     stale = None
-    if DB_SRC().exists() and DB_CACHE().exists():
-        stale = DB_CACHE().stat().st_mtime < DB_SRC().stat().st_mtime
+    if cfg.compile_db.exists() and cfg.db_cache.exists():
+        stale = cfg.db_cache.stat().st_mtime < cfg.compile_db.stat().st_mtime
     return {
-        "repo": str(REPO_ROOT()),
-        "compile_db": str(DB_SRC()) if DB_SRC().exists() else None,
-        "db_cached": DB_CACHE().exists(),
+        "repo": cfg.root.as_posix(),
+        "config": cfg.path.as_posix(),
+        "compile_db": cfg.compile_db.as_posix() if cfg.compile_db.exists() else None,
+        "db_cached": cfg.db_cache.exists(),
         "db_stale": stale,
         "clang_tidy": _tool_version(clang_tidy(), "--version"),
         "clang_format": _tool_version(clang_format(), "--version"),
         "current_session": current_session(),
-        "source_dirs": [str(d) for d in SOURCE_DIRS()],
+        "source_roots": [d.as_posix() for d in cfg.source_roots],
+        "never_fix": list(cfg.never_fix),
+        "suffixes": list(cfg.suffixes),
+        "header_filter": cfg.header_filter,
+        "work_dir": cfg.work_dir.as_posix(),
     }
 
 
@@ -938,10 +1179,9 @@ def build_mcp_server():
     def apply_fixes_tool(session: str | None = None, allow_all: bool = False) -> dict:
         """Apply an analyze session's source-file fixes, once and serially.
 
-        Only `src/` and `include/` files are fixed; test files are never
-        auto-fixed (clang-tidy's fixes break CBelt's macros). Refuses when
-        HEAD moved since the analyze, or when a whole-tree session is applied
-        without allow_all=true.
+        Only files inside a configured source root and not on the never-fix
+        list are written. Refuses when HEAD moved since the analyze, or when
+        a whole-tree session is applied without allow_all=true.
         """
         return apply_fixes(session, allow_all=allow_all)
 
@@ -951,11 +1191,6 @@ def build_mcp_server():
         formatting; check=false rewrites them in place."""
         targets = resolve_targets(diff=diff, staged=staged)
         return format_files(targets["format"], check=check)
-
-    @server.tool()
-    def build() -> dict:
-        """Run an incremental cmake build and refresh the compile database."""
-        return do_build()
 
     @server.tool()
     def affected_files(paths: list[str]) -> dict:
@@ -998,7 +1233,7 @@ def main(argv: list[str] | None = None) -> int:
     p_analyze.add_argument("--fail-on-findings", action="store_true", help="exit 1 if anything was reported")
 
     p_fix = sub.add_parser(
-        "fix", help="apply the last analyze session's source fixes (tests are never auto-fixed)"
+        "fix", help="apply the last analyze session's source fixes (never-fix paths are skipped)"
     )
     p_fix.add_argument("--session", default=None)
     p_fix.add_argument(
@@ -1017,7 +1252,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_format.add_argument("--check", action="store_true", help=argparse.SUPPRESS)
 
-    sub.add_parser("build", help="incremental cmake build + refresh compile db")
+    sub.add_parser("init", help="write a tidygate.toml with the defaults")
     sub.add_parser("status", help="report db freshness, tool versions, session state")
     sub.add_parser("hook", help="pre-commit entry point")
     sub.add_parser("install-hook", help="install the pre-commit hook")
@@ -1028,6 +1263,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     _set_root(Path(args.root) if args.root else None)
+    _reset_config(None)
     # Resolve the repository once, before any command runs, so a failure here
     # is one clear message instead of whichever function happened to call git.
     REPO_ROOT()
@@ -1039,6 +1275,12 @@ def main(argv: list[str] | None = None) -> int:
         return run_hook()
     if args.command == "install-hook":
         return _emit(install_hook())
+    if args.command == "init":
+        return _emit(init_config())
+
+    # Every remaining command reads the configuration, so a bad or missing
+    # tidygate.toml fails here, once, before any work starts.
+    CFG()
 
     if args.command == "analyze":
         targets = resolve_targets(diff=not args.all, staged=True)
@@ -1076,9 +1318,6 @@ def main(argv: list[str] | None = None) -> int:
         result = format_files(targets["format"], check=not args.write, jobs=args.jobs)
         _emit(result)
         return 0 if result["ok"] else 1
-
-    if args.command == "build":
-        return _emit(do_build())
 
     if args.command == "status":
         return _emit(status())

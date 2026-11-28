@@ -1,0 +1,9 @@
+# tidygate.toml - repository configuration for tidygate.
+# tidygate does not build this project: it reads a compile database produced
+# by whatever already builds it (or by an LSP with export support).
+source_roots = ["."]
+
+# tidygate's own sources and test fixtures are never rewritten by clang-tidy.
+never_fix = [".venv/**", "tests/fixtures/**"]
+
+compile_db = "build/compile_commands.json"
