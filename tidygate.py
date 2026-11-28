@@ -566,6 +566,13 @@ def _view_database(entries: list[dict], work_root: Path) -> list[dict]:
         for key in ("file", "directory"):
             if copy.get(key):
                 copy[key] = str(_map_target(Path(copy[key]), work_root))
+        # The view holds tracked files only, so a mapped directory (typically
+        # <view>/build) does not exist. clang-tidy launched with a missing
+        # working directory dies with an illegal-instruction fault, so point
+        # the entry at the view root, which always exists and has the same
+        # relative layout.
+        if copy.get("directory") and not Path(copy["directory"]).is_dir():
+            copy["directory"] = str(work_root)
         if copy.get("command"):
             # Longest first, so a directory prefix is replaced before a file
             # path that happens to contain it as a substring.
@@ -1376,6 +1383,24 @@ def run_hook() -> int:
         filtered = [d for d in filtered if d["file"] in hunks and d["line"] in hunks[d["file"]]]
 
     n_hunk_filtered = n_pre_hunk - len(filtered)
+
+    # A non-zero analyser exit with nothing parsable is a crash or a broken
+    # database, not a clean run. Pass only when the analysis actually ran.
+    if result["returncode"] != 0 and not result["diagnostics"]:
+        print("", file=sys.stderr)
+        print("tidygate: commit blocked", file=sys.stderr)
+        print(
+            "  clang-tidy did not run correctly: it exited "
+            f"{result['returncode']} without reporting any diagnostic.",
+            file=sys.stderr,
+        )
+        print(
+            "  run `tidygate analyze` to see the raw output - this is a "
+            "toolchain or compile-database fault, not a finding.",
+            file=sys.stderr,
+        )
+        print("", file=sys.stderr)
+        return 1
 
     problems = bool(filtered) or not fmt["ok"]
     if not problems:

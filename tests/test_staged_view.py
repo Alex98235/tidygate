@@ -213,3 +213,62 @@ class TestFirstCommit:
             assert (view.path / "src" / "a.cpp").exists()
         finally:
             tg._remove_view(view)
+
+
+class TestViewDatabaseDirectories:
+    """A view database must only name directories that exist.
+
+    clang-tidy is launched with each entry's ``directory`` as its working
+    directory. Pointing it at a path the view does not contain (the common
+    case: a gitignored ``build/`` that checkout-index never materialises)
+    makes clang-tidy fault instead of reporting, so the gate fails open.
+    """
+
+    def test_missing_directory_is_remapped_to_the_view_root(self, repo: Path) -> None:
+        (repo / "src" / "a.cpp").write_text(FAULT, encoding="utf-8")
+        _git(repo, "add", "src/a.cpp")
+
+        view = tg.prepare_staged_view()
+        try:
+            entry = {
+                "directory": str(repo / "build"),
+                "file": str(repo / "src" / "a.cpp"),
+                "command": "clang++ -c " + str(repo / "src" / "a.cpp"),
+            }
+            out = tg._view_database([entry], view.path)
+
+            assert out[0]["directory"] == str(view.path)
+            assert Path(out[0]["directory"]).is_dir()
+            assert not (view.path / "build").exists()
+        finally:
+            tg._remove_view(view)
+
+    def test_existing_directory_is_left_alone(self, repo: Path) -> None:
+        (repo / "src" / "a.cpp").write_text(FAULT, encoding="utf-8")
+        _git(repo, "add", "src/a.cpp")
+
+        view = tg.prepare_staged_view()
+        try:
+            out = tg._view_database(
+                [{"directory": str(view.path), "file": str(view.path / "src" / "a.cpp")}],
+                view.path,
+            )
+            assert out[0]["directory"] == str(view.path)
+        finally:
+            tg._remove_view(view)
+
+    def test_every_mapped_directory_exists(self, repo: Path) -> None:
+        """The invariant, stated once: no entry may name a missing directory."""
+        (repo / "src" / "a.cpp").write_text(FAULT, encoding="utf-8")
+        _git(repo, "add", "src/a.cpp")
+
+        view = tg.prepare_staged_view()
+        try:
+            entries = [
+                {"directory": str(repo / "build"), "file": str(repo / "src" / "a.cpp")},
+                {"directory": str(repo / "build" / "test"), "file": str(repo / "src" / "b.cpp")},
+            ]
+            for out in tg._view_database(entries, view.path):
+                assert Path(out["directory"]).is_dir(), out["directory"]
+        finally:
+            tg._remove_view(view)
