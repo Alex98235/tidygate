@@ -10,14 +10,55 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
       - name: Install dependencies
         run: pip install ".[test]"
       - name: Unit tests
         run: python -m pytest tests/ -q
       - name: Verify the CLI starts
         run: tidygate --help
+
+  mcp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      # The MCP extra is opt-in, so it does not come with [test]. Without it the
+      # MCP tests skip themselves, which would make this job a green no-op.
+      - name: Install dependencies
+        run: pip install ".[test,mcp]"
+      - name: Prove the extra installed
+        run: python -c "import mcp"
+      - name: MCP tests
+        run: python -m pytest tests/test_mcp.py -q
+
+  install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install from the checkout
+        run: pip install .
+      - name: Smoke test the console script
+        run: |
+          tidygate --help
+          # Outside a work tree, status must exit 2 with a message rather than
+          # crash on an unhandled exception.
+          set +e
+          (cd /tmp && tidygate status)
+          code=$?
+          set -e
+          echo "status exited $code"
+          test "$code" -eq 2

@@ -1682,13 +1682,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     _set_root(Path(args.root) if args.root else None)
     _reset_config(None)
-    # Resolve the repository once, before any command runs, so a failure here
-    # is one clear message instead of whichever function happened to call git.
-    REPO_ROOT()
 
+    # The server is launched by a client that chooses the working directory, so
+    # requiring a repository here would make it fail to start in the one place
+    # it is most useful. Resolving the root is deferred to the tool calls, where
+    # a missing repository becomes an error the client can read.
     if args.command == "mcp":
         build_mcp_server().run()
         return 0
+
+    # Every other command needs the repository, so resolve it once, before the
+    # work starts. A failure here is one clear message instead of whichever
+    # function happened to call git first.
+    REPO_ROOT()
+
     if args.command == "hook":
         return run_hook()
     if args.command == "install-hook":
