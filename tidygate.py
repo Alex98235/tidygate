@@ -1640,10 +1640,15 @@ def install_hook() -> dict:
 
 def build_mcp_server():
     from mcp.server.mcpserver import MCPServer
+    from mcp_types import ToolAnnotations
+
+    _RO = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+    _DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
+    _MUTABLE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
 
     server = MCPServer("tidygate", version=_version())
 
-    @server.tool()
+    @server.tool(annotations=_RO)
     def analyze_targets(diff: bool = True, staged: bool = True, files: list[str] | None = None) -> dict:
         """Run clang-tidy over targets without modifying any source.
 
@@ -1668,7 +1673,7 @@ def build_mcp_server():
         result["clean"] = not result["diagnostics"]
         return result
 
-    @server.tool()
+    @server.tool(annotations=_DESTRUCTIVE)
     def apply_fixes_tool(session: str | None = None, allow_all: bool = False) -> dict:
         """Apply an analyze session's source-file fixes, once and serially.
 
@@ -1678,19 +1683,19 @@ def build_mcp_server():
         """
         return apply_fixes(session, allow_all=allow_all)
 
-    @server.tool()
+    @server.tool(annotations=_MUTABLE)
     def format_sources(diff: bool = True, staged: bool = True, check: bool = True) -> dict:
         """Run clang-format. check=true is a dry run that reports files needing
         formatting; check=false rewrites them in place."""
         targets = resolve_targets(diff=diff, staged=staged)
         return format_files(targets["format"], check=check)
 
-    @server.tool()
+    @server.tool(annotations=_RO)
     def affected_files(paths: list[str]) -> dict:
         """Map changed files to the translation units and headers they affect."""
         return affected(paths)
 
-    @server.tool()
+    @server.tool(annotations=_RO)
     def status_tool() -> dict:
         """Report compile-database freshness, tool versions and session state."""
         return status()
