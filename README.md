@@ -74,8 +74,10 @@ on lines the diff actually changed.
 2. It materialises the staged content into a temporary directory, so
     analysis always sees exactly what you intend to commit, not your
     working tree.
-3. It runs `run-clang-tidy` in parallel on every affected translation unit,
-    including translation units pulled in by a changed header.
+3. It runs `run-clang-tidy` once per compile-database entry, in parallel, so a
+    file built by more than one target - release, debug, tests - is analysed in
+    every configuration and a finding behind a configuration-specific macro is
+    not skipped. Translation units pulled in by a changed header are included.
 4. It filters every diagnostic against the diff hunks: a warning on an
     unchanged line is silently dropped.
 5. It runs `clang-format --dry-run` on the same set of files.

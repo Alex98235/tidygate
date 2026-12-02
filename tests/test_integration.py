@@ -120,3 +120,41 @@ class TestHookEndToEnd:
 
         result = _hook(repo)
         assert "src/a.cpp" in result.stderr.replace("\\", "/")
+
+
+def _duplicate_entry(repo: Path) -> None:
+    """Give the repository a second compile-db entry for the same file.
+
+    This is the shape of any project with more than one target: a release and
+    a debug executable, or a test runner that compiles the same sources. Both
+    commands are real work, so both are analysed and both are counted.
+    """
+    db_path = repo / "build" / "compile_commands.json"
+    entry = json.loads(db_path.read_text(encoding="utf-8"))[0]
+    debug = dict(entry)
+    debug["command"] = entry["command"].replace("clang++", "clang++ -DDEBUG")
+    db_path.write_text(json.dumps([entry, debug], indent=2), encoding="utf-8")
+
+
+class TestDuplicateCompileEntries:
+    """One file, two targets: two analyses, both accounted for."""
+
+    def test_clean_tree_with_two_targets_passes(self, repo: Path) -> None:
+        _duplicate_entry(repo)
+
+        result = _hook(repo)
+
+        assert result.returncode == 0, result.stderr[:500]
+        assert "could not analyse" not in result.stderr
+
+    def test_fault_is_found_and_not_blamed_on_a_broken_unit(self, repo: Path) -> None:
+        _duplicate_entry(repo)
+        (repo / "src" / "a.cpp").write_text(FAULT, encoding="utf-8")
+        _git(repo, "add", "src/a.cpp")
+
+        result = _hook(repo)
+
+        assert result.returncode == 1
+        assert "misc-const-correctness" in result.stderr
+        assert "could not analyse" not in result.stderr
+

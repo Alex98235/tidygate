@@ -601,8 +601,28 @@ def _db_entries() -> list[dict]:
     return json.loads(ensure_db().read_text(encoding="utf-8"))
 
 
+def _is_tidy_source(path: Path) -> bool:
+    """True when *path* is a file clang-tidy can analyse.
+
+    The compile database also lists inputs for other compilers - a Windows
+    resource script built by windres, for instance. Those are compilations but
+    not translation units: handing one to clang-tidy yields a
+    clang-diagnostic-error with no analysis behind it, which reads as a broken
+    unit rather than as a file that was never in scope.
+    """
+    return path.suffix in CFG().suffixes
+
+
 def _db_tus() -> set[Path]:
-    return {Path(e["file"]).resolve() for e in _db_entries() if e.get("file")}
+    """The translation units the compile database knows about."""
+    tus: set[Path] = set()
+    for entry in _db_entries():
+        if not entry.get("file"):
+            continue
+        path = Path(entry["file"]).resolve()
+        if _is_tidy_source(path):
+            tus.add(path)
+    return tus
 
 
 # --------------------------------------------------------------------------
@@ -1000,6 +1020,60 @@ def _yaml_fix_files(fixes_dir: Path) -> list[str]:
 # --------------------------------------------------------------------------
 
 
+def _write_unit_databases(entries: list[dict], db_dir: Path) -> list[Path]:
+    """Write one single-entry compile database per entry, and return its dirs.
+
+    A unit is one compile command. Each gets its own database so clang-tidy
+    runs exactly once for it: a file built by several targets is checked in
+    every configuration, each command produces its own fixes file and exit
+    code, and a failure names the command that failed instead of the whole
+    file.
+    """
+    unit_dirs: list[Path] = []
+    for index, entry in enumerate(entries):
+        unit_dir = db_dir / f"unit-{index:02d}"
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        (unit_dir / "compile_commands.json").write_text(
+            json.dumps([entry], indent=2), encoding="utf-8"
+        )
+        _copy_clang_config(REPO_ROOT(), unit_dir)
+        unit_dirs.append(unit_dir)
+    return unit_dirs
+
+
+def _unit_failed(returncode: int, output: str) -> bool:
+    """True when clang-tidy never analysed the unit.
+
+    A compile error - a missing include, ``#error``, bad syntax - is reported
+    as ``clang-diagnostic-error`` at whatever header caused it. That is not a
+    finding to report and not proof the unit ran: the hunk filter would drop
+    it, so the gate has to refuse on it rather than pass quietly. Any other
+    non-zero exit is clang-tidy's findings-as-errors, which is a unit that
+    ran. An exit outside {0, 1} is the analyser itself crashing.
+    """
+    if "clang-diagnostic-error" in output:
+        return True
+    return returncode not in (0, 1)
+
+
+def _run_unit(
+    unit_dir: Path, fixes_dir: Path, work_root: Path, jobs: int
+) -> tuple[int, str]:
+    """Analyse one single-entry database; return its exit code and output."""
+    cmd = [
+        sys.executable,
+        run_clang_tidy(),
+        "-p",
+        str(unit_dir),
+        f"-export-fixes={fixes_dir}{os.sep}",
+        f"-header-filter={CFG().header_filter}",
+        "-j",
+        str(jobs),
+    ]
+    proc = subprocess.run(cmd, cwd=work_root, capture_output=True, text=True)
+    return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+
+
 def analyze(
     targets: list[str],
     jobs: int = DEFAULT_JOBS,
@@ -1044,10 +1118,13 @@ def analyze(
     db_dir.mkdir(parents=True, exist_ok=True)
 
     canonical = json.loads(db.read_text(encoding="utf-8"))
+    canonical_targets = {str(Path(t).resolve()) for t in targets}
     kept = [
         e
         for e in canonical
-        if e.get("file") and str(Path(e["file"]).resolve()) in {str(Path(t).resolve()) for t in targets}
+        if e.get("file")
+        and _is_tidy_source(Path(e["file"]))
+        and str(Path(e["file"]).resolve()) in canonical_targets
     ]
     entries = _view_database(kept, work_root) if work_root != REPO_ROOT() else kept
     (db_dir / "compile_commands.json").write_text(json.dumps(entries, indent=2), encoding="utf-8")
@@ -1065,18 +1142,15 @@ def analyze(
     }
     (session / "session.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
-    cmd = [
-        sys.executable,
-        run_clang_tidy(),
-        "-p",
-        str(db_dir),
-        f"-export-fixes={fixes_dir}{os.sep}",
-        f"-header-filter={CFG().header_filter}",
-        "-j",
-        str(jobs),
-    ]
-    proc = subprocess.run(cmd, cwd=work_root, capture_output=True, text=True)
-    output = (proc.stdout or "") + (proc.stderr or "")
+    unit_dirs = _write_unit_databases(entries, db_dir)
+    with ThreadPoolExecutor(max_workers=max(1, min(jobs, len(unit_dirs)))) as pool:
+        units = list(
+            pool.map(
+                lambda unit_dir: _run_unit(unit_dir, fixes_dir, work_root, 1),
+                unit_dirs,
+            )
+        )
+    output = "".join(text for _, text in units)
     diagnostics = _parse_diagnostics(output)
     if work_root != REPO_ROOT():
         for diag in diagnostics:
@@ -1094,12 +1168,13 @@ def analyze(
     yamls = list(fixes_dir.glob("*.yaml"))
     fix_files = _yaml_fix_files(fixes_dir)
 
-    # run-clang-tidy exits non-zero if any translation unit failed, but it only
-    # writes a fixes file for the ones that ran. Comparing the expected count to
-    # the files produced separates "analysed everything, found something" from
-    # "some unit crashed", which the aggregate return code cannot.
+    # One invocation per compile-db entry, so a unit counted as analysed is a
+    # unit clang-tidy processed: its exit code and output belong to that one
+    # command, and no exported file has to exist for a clean unit to count.
     expected = len(entries)
-    failed = max(0, expected - len(yamls))
+    analysed = sum(1 for returncode, text in units if not _unit_failed(returncode, text))
+    failed = max(0, expected - analysed)
+    returncode = next((code for code, _ in units if code != 0), 0)
 
     CFG().work_dir.mkdir(parents=True, exist_ok=True)
     CFG().current_session.write_text(session_id, encoding="utf-8")
@@ -1111,8 +1186,8 @@ def analyze(
         "diagnostics": diagnostics,
         "fix_list": {"session": session_id, "files": fix_files, "tu_yamls": len(yamls)},
         "clean": not diagnostics,
-        "returncode": proc.returncode,
-        "units": {"expected": expected, "analysed": len(yamls), "failed": failed},
+        "returncode": returncode,
+        "units": {"expected": expected, "analysed": analysed, "failed": failed},
     }
 
 
