@@ -770,6 +770,10 @@ def prepare_staged_view() -> StagedView:
     # Copy clang-tidy configuration into the view so analysis uses the same
     # checks as the working tree.
     _copy_clang_config(root, scratch)
+    # Populate submodule directories: checkout-index only creates empty dirs
+    # for submodule paths, but clang-tidy needs the actual source files to
+    # analyse translation units that include headers via submodule references.
+    _populate_submodules(scratch)
     _SCRATCH = scratch
     return StagedView(scratch, "checkout-index")
 
@@ -788,6 +792,51 @@ def _copy_clang_config(from_root: Path, to_root: Path) -> None:
             dst = to_root / name
             if not dst.exists():
                 shutil.copy2(src, dst)
+
+
+def _populate_submodules(scratch: Path) -> None:
+    """Copy submodule content from the working tree into the staged view.
+
+    ``git checkout-index`` creates an empty directory for each submodule path
+    (the index holds a gitlink, not the submodule's files).  Translation units
+    that include headers from a submodule cannot be analysed without those
+    sources, so every submodule directory found in the scratch view is
+    populated from the real working tree.
+    """
+    root = REPO_ROOT()
+    modules_path = root / ".gitmodules"
+    if not modules_path.is_file():
+        return
+
+    proc = subprocess.run(
+        ["git", "submodule", "status"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return
+
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # Format: <sha> <path> (<ref>)
+        # Strip leading - or + (flag characters)
+        parts = line.lstrip("-+ ").split()
+        if len(parts) < 2:
+            continue
+        sub_path = parts[1]
+        source = root / sub_path
+        target = scratch / sub_path
+        if source.is_dir() and target.is_dir():
+            # Copy the submodule's tracked files into the view.
+            for entry in source.rglob("*"):
+                if entry.is_file():
+                    rel = entry.relative_to(source)
+                    dest = target / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(entry, dest)
 
 
 def _remove_view(view: StagedView | None) -> None:
