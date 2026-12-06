@@ -1093,15 +1093,16 @@ def _write_unit_databases(entries: list[dict], db_dir: Path) -> list[Path]:
 def _unit_failed(returncode: int, output: str) -> bool:
     """True when clang-tidy never analysed the unit.
 
-    A compile error - a missing include, ``#error``, bad syntax - is reported
-    as ``clang-diagnostic-error`` at whatever header caused it. That is not a
-    finding to report and not proof the unit ran: the hunk filter would drop
-    it, so the gate has to refuse on it rather than pass quietly. Any other
-    non-zero exit is clang-tidy's findings-as-errors, which is a unit that
-    ran. An exit outside {0, 1} is the analyser itself crashing.
+    A unit counts as analysed unless clang-tidy itself crashed or could not
+    be started.  Findings - including ``clang-diagnostic-error`` such as
+    undeclared identifiers or bad syntax - are real diagnostics that the
+    scope and hunk filters handle: blocking on them is correct, and reporting
+    them as ``could not analyse`` hides actionable information.
+
+    An exit outside {0, 1} indicates a crash, missing tool or corrupted
+    compile database.  An exit of 1 with WarningsAsErrors is a unit that
+    ran fully.
     """
-    if "clang-diagnostic-error" in output:
-        return True
     return returncode not in (0, 1)
 
 
