@@ -5,8 +5,8 @@ that ran.
 A unit is one compile command. Counting commands rather than files means a
 file built by several targets is checked in each configuration, and a command
 that never ran is named instead of being averaged away. A unit is analysed
-unless clang-tidy reports a compile error or crashes; a unit that finds
-nothing is analysed, not missing.
+unless clang-tidy itself crashes (exit outside {0, 1}); a compile error
+reported by clang-tidy is a real diagnostic, not a unit failure.
 
 These tests pin both rules without needing clang on the machine.
 """
@@ -44,16 +44,18 @@ class TestUnitFailed:
             (0, "", False),
             # Findings promoted to errors: the unit ran, it found something.
             (1, "a.cpp:3:5: error: x [misc-const-correctness]", False),
-            # A missing include, bad syntax or an #error means no analysis of
-            # the unit happened, whatever the exit code says.
-            (1, "error: 'lua.h' file not found [clang-diagnostic-error]", True),
+            # A compile error is a real diagnostic, not a unit failure.
+            # clang-tidy ran and found something actionable, so the unit
+            # counts as analysed. The scope and hunk filters decide whether
+            # to block the commit.
+            (1, "error: 'lua.h' file not found [clang-diagnostic-error]", False),
             (
                 1,
                 "error: 'lua.h' file not found [clang-diagnostic-error]\n"
                 "Error while processing transaction.cpp.",
-                True,
+                False,
             ),
-            # The analyser itself dying.
+            # The analyser itself dying (crash, OOM, signal).
             (2, "", True),
             (139, "", True),
         ],
@@ -63,9 +65,9 @@ class TestUnitFailed:
     ) -> None:
         assert tg._unit_failed(returncode, output) is expected
 
-    def test_diagnostic_error_beats_a_clean_exit(self) -> None:
-        """clang can exit 0 while the unit was never really compiled."""
-        assert tg._unit_failed(0, "error: bad [clang-diagnostic-error]") is True
+    def test_clean_exit_is_always_clean(self) -> None:
+        """Exit 0 means the tool ran even if its output contains an error tag."""
+        assert tg._unit_failed(0, "error: bad [clang-diagnostic-error]") is False
 
 
 # -- what is a translation unit --------------------------------------------
@@ -148,7 +150,7 @@ class TestAnalyzeAccounting:
         assert len(seen) == 2
         assert result["returncode"] == 0
 
-    def test_a_broken_unit_is_counted_as_failed(
+    def test_a_crashing_unit_is_counted_as_failed(
         self, duplicate_db: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         calls = {"n": 0}
@@ -156,7 +158,8 @@ class TestAnalyzeAccounting:
         def fake_run(unit_dir: Path, fixes_dir: Path, work_root: Path, jobs: int):
             calls["n"] += 1
             if calls["n"] == 1:
-                return 1, "error: 'lua.h' file not found [clang-diagnostic-error]"
+                # Simulate a tool crash (exit code outside {0, 1}).
+                return 2, ""
             return 0, ""
 
         monkeypatch.setattr(tg, "_run_unit", fake_run)
